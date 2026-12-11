@@ -283,3 +283,90 @@ def test_prepare_dflash_inputs_compiles_once_for_all_query_lengths():
     warmed = compiled_variants()
     _run_prepare(**kwargs, num_scheduled_tokens=300)
     assert compiled_variants() == warmed
+
+
+def test_prepare_dflash_inputs_groups_in_one_launch_match_one_each():
+    """Draft KV cache groups prepared in one launch get the outputs that one
+    launch for each group writes: the shared ones and each group's slots."""
+    from vllm.v1.worker.gpu.spec_decode.dflash.speculator import (
+        prepare_dflash_inputs,
+    )
+
+    device = torch.device(current_platform.device_type)
+    g = torch.Generator().manual_seed(0)
+    max_reqs, max_tokens, steps = 4, 32, 5
+    q_lens = [3, 6]
+    ctx = [1000, 70000]
+    starts = torch.tensor([0, 3, 9], dtype=torch.int32, device=device)
+    positions = torch.cat([torch.arange(c - q, c) for c, q in zip(ctx, q_lens)])
+    input_batch = SimpleNamespace(
+        num_reqs=2,
+        num_scheduled_tokens=np.array(q_lens, dtype=np.int32),
+        positions=positions.to(device),
+        query_start_loc=starts,
+        idx_mapping=torch.tensor([3, 1], dtype=torch.int32, device=device),
+    )
+    sizes, strides = [64, 128, 256], [64, 64, 256]
+    tables = [
+        torch.randint(1, 5000, (max_reqs, 600), generator=g, dtype=torch.int32).to(
+            device
+        )
+        for _ in sizes
+    ]
+
+    def outputs(groups):
+        def full(n, dtype):
+            return torch.full((n,), -9, dtype=dtype, device=device)
+
+        buffers = SimpleNamespace(
+            input_ids=full(max_tokens, torch.int32),
+            positions=full(max_tokens, torch.int64),
+            is_padding=torch.zeros(max_tokens, dtype=torch.bool, device=device),
+            query_start_loc=full(max_reqs + 1, torch.int32),
+            seq_lens=full(max_reqs, torch.int32),
+        )
+        qslots = [full(max_tokens, torch.int64) for _ in groups]
+        cslots = [full(max_tokens, torch.int64) for _ in groups]
+        rest = [
+            full(max_tokens, torch.int64),
+            full(max_reqs * steps, torch.int64),
+            full(max_reqs * steps, torch.int64),
+            full(max_reqs * steps, torch.int32),
+            torch.zeros(max_reqs, device=device),
+            torch.zeros(max_reqs, dtype=torch.int64, device=device),
+        ]
+        prepare_dflash_inputs(
+            buffers,
+            qslots,
+            rest[0],
+            cslots,
+            *rest[1:],
+            input_batch,
+            torch.tensor([1, 0], dtype=torch.int32, device=device),
+            torch.tensor([1, 2], dtype=torch.int32, device=device),
+            torch.arange(max_reqs, device=device) + 50,
+            torch.arange(max_reqs, device=device) + 90,
+            torch.rand(max_reqs, generator=g).to(device),
+            torch.arange(max_reqs, device=device),
+            [tables[i] for i in groups],
+            [sizes[i] for i in groups],
+            [strides[i] for i in groups],
+            0,
+            1,
+            1,
+            123,
+            steps + 1,
+            steps,
+            max_reqs,
+            max_tokens,
+            1 << 20,
+        )
+        shared = [*vars(buffers).values(), *rest[:4], rest[5]]
+        return shared, qslots, cslots
+
+    together = outputs([0, 1, 2])
+    for i in range(3):
+        alone = outputs([i])
+        assert all(torch.equal(a, b) for a, b in zip(together[0], alone[0]))
+        assert torch.equal(together[1][i], alone[1][0])
+        assert torch.equal(together[2][i], alone[2][0])

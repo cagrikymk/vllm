@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
+from collections.abc import Sequence
 from typing import Any
 
 import torch
@@ -575,45 +576,48 @@ class DFlashSpeculator(DraftModelSpeculator):
         # The query slot mapping is written into the shared BlockTables slot_mappings.
         # That buffer's address is what the captured CUDA graph reads from at replay.
         assert self.draft_kv_cache_group_id >= 0
-        # Support multiple draft KV cache groups by preparing inputs once for each
-        for i, gid in enumerate(self.draft_kv_cache_group_ids):
+        # One launch for every draft KV cache group: only their slots differ.
+        gids = self.draft_kv_cache_group_ids
+        block_strides = []
+        for gid in gids:
             block_stride = self.block_tables.block_sizes[gid]
             group = self.attn_groups[gid][0]
             if group.kernel_block_stride:
                 assert group.kernel_block_size is not None
                 block_stride = group.kernel_block_stride * group.kernel_block_size
-            prepare_dflash_inputs(
-                self.input_buffers,
-                self.block_tables.slot_mappings[gid],
-                self.context_positions,
-                self._context_slot_mappings[i],
-                self.sample_indices,
-                self.sample_pos,
-                self.sample_idx_mapping,
-                self.temperature,
-                self.seeds,
-                input_batch,
-                num_sampled,
-                num_rejected,
-                last_sampled,
-                next_prefill_tokens,
-                temperature,
-                seeds,
-                self.block_tables.input_block_tables[gid],
-                self.block_tables.block_sizes[gid],
-                block_stride,
-                self.block_tables.cp_rank,
-                self.dcp_size,
-                self.block_tables.cp_interleave,
-                self.parallel_drafting_token_id,
-                self.num_query_per_req,
-                self.num_speculative_steps,
-                self.max_num_reqs,
-                self.max_num_tokens,
-                self.max_model_len,
-                self.sample_from_anchor,
-                num_reqs,
-            )
+            block_strides.append(block_stride)
+        prepare_dflash_inputs(
+            self.input_buffers,
+            [self.block_tables.slot_mappings[gid] for gid in gids],
+            self.context_positions,
+            [self._context_slot_mappings[i] for i in range(len(gids))],
+            self.sample_indices,
+            self.sample_pos,
+            self.sample_idx_mapping,
+            self.temperature,
+            self.seeds,
+            input_batch,
+            num_sampled,
+            num_rejected,
+            last_sampled,
+            next_prefill_tokens,
+            temperature,
+            seeds,
+            [self.block_tables.input_block_tables[gid] for gid in gids],
+            [self.block_tables.block_sizes[gid] for gid in gids],
+            block_strides,
+            self.block_tables.cp_rank,
+            self.dcp_size,
+            self.block_tables.cp_interleave,
+            self.parallel_drafting_token_id,
+            self.num_query_per_req,
+            self.num_speculative_steps,
+            self.max_num_reqs,
+            self.max_num_tokens,
+            self.max_model_len,
+            self.sample_from_anchor,
+            num_reqs,
+        )
 
         if num_speculative_tokens == 0:
             # No drafts are needed: store the context K/V to keep the drafter in
@@ -725,6 +729,7 @@ def _pad_dflash_inputs(
     out_sample_pos_ptr,
     out_sample_idx_mapping_ptr,
     pad_idx,
+    shared,
     num_reqs,
     num_query_per_req,
     num_speculative_steps,
@@ -741,11 +746,11 @@ def _pad_dflash_inputs(
     last_query_end = num_reqs * num_query_per_req
     for i in range(num_reqs + start, max_num_reqs + 1, stride):
         block = i + tl.arange(0, BLOCK_SIZE)
-        mask = block < max_num_reqs + 1
+        mask = shared & (block < max_num_reqs + 1)
         tl.store(out_query_start_loc_ptr + block, last_query_end, mask=mask)
     for i in range(num_reqs + start, max_num_reqs, stride):
         block = i + tl.arange(0, BLOCK_SIZE)
-        mask = block < max_num_reqs
+        mask = shared & (block < max_num_reqs)
         tl.store(out_seq_lens_ptr + block, 0, mask=mask)
     # Padded sample slots point at query index 0 (a valid row in
     # last_hidden_states) so CG replay never reads OOB. Padded
@@ -754,7 +759,7 @@ def _pad_dflash_inputs(
     pad_end = max_num_reqs * num_speculative_steps
     for i in range(num_reqs * num_speculative_steps + start, pad_end, stride):
         block = i + tl.arange(0, BLOCK_SIZE)
-        mask = block < pad_end
+        mask = shared & (block < pad_end)
         tl.store(out_sample_indices_ptr + block, 0, mask=mask)
         tl.store(out_sample_pos_ptr + block, 0, mask=mask)
         tl.store(out_sample_idx_mapping_ptr + block, -1, mask=mask)
@@ -764,9 +769,9 @@ def _pad_dflash_inputs(
     for i in range(last_query_end + start, max_num_tokens, stride):
         block = i + tl.arange(0, BLOCK_SIZE)
         mask = block < max_num_tokens
-        tl.store(out_input_ids_ptr + block, 0, mask=mask)
-        tl.store(out_query_positions_ptr + block, 0, mask=mask)
-        tl.store(out_is_padding_ptr + block, True, mask=mask)
+        tl.store(out_input_ids_ptr + block, 0, mask=shared & mask)
+        tl.store(out_query_positions_ptr + block, 0, mask=shared & mask)
+        tl.store(out_is_padding_ptr + block, True, mask=shared & mask)
         tl.store(out_query_slot_mapping_ptr + block, PAD_SLOT_ID, mask=mask)
 
 
@@ -778,9 +783,7 @@ def _prepare_dflash_inputs_kernel(
     out_is_padding_ptr,
     out_query_start_loc_ptr,
     out_seq_lens_ptr,
-    out_query_slot_mapping_ptr,
     out_context_positions_ptr,
-    out_context_slot_mapping_ptr,
     out_sample_indices_ptr,
     out_sample_pos_ptr,
     out_sample_idx_mapping_ptr,
@@ -797,13 +800,11 @@ def _prepare_dflash_inputs_kernel(
     # Sampling params
     temperature_ptr,
     seeds_ptr,
-    # Block table for slot mapping lookup.
-    block_table_ptr,
-    block_table_stride,
+    # Per draft KV cache group (int64 rows): query slot mapping, context slot
+    # mapping, block table, block table stride, block size, block stride.
+    group_table_ptr,
     # Scalars
     parallel_drafting_token_id,
-    block_size,
-    block_stride,
     num_query_per_req,
     num_speculative_steps,
     max_num_reqs,
@@ -820,6 +821,16 @@ def _prepare_dflash_inputs_kernel(
 ):
     req_idx = tl.program_id(0)
     block_idx = tl.program_id(1)
+    # Group 0 writes every output; the other groups only their slot mappings.
+    group = tl.program_id(2)
+    shared = group == 0
+    row = group_table_ptr + group * 6
+    out_query_slot_mapping_ptr = tl.load(row).to(tl.pointer_type(tl.int64))
+    out_context_slot_mapping_ptr = tl.load(row + 1).to(tl.pointer_type(tl.int64))
+    block_table_ptr = tl.load(row + 2).to(tl.pointer_type(tl.int32))
+    block_table_stride = tl.load(row + 3)
+    block_size = tl.load(row + 4)
+    block_stride = tl.load(row + 5)
     if req_idx >= num_reqs:
         if block_idx == 0:
             _pad_dflash_inputs(
@@ -833,6 +844,7 @@ def _prepare_dflash_inputs_kernel(
                 out_sample_pos_ptr,
                 out_sample_idx_mapping_ptr,
                 req_idx - num_reqs,
+                shared,
                 num_reqs,
                 num_query_per_req,
                 num_speculative_steps,
@@ -903,7 +915,7 @@ def _prepare_dflash_inputs_kernel(
     # PAD_SLOT_ID. That is intentional — those rows write no KV and their
     # positions are never consumed, but the span must stay fully initialized so
     # a replayed graph cannot observe a stale value from an earlier batch.
-    tl.store(out_context_positions_ptr + ctx_start + j, ctx_pos, mask=is_ctx)
+    tl.store(out_context_positions_ptr + ctx_start + j, ctx_pos, mask=shared & is_ctx)
     tl.store(out_context_slot_mapping_ptr + ctx_start + j, ctx_slot, mask=is_ctx)
 
     # --- Query positions / input_ids / slots ---
@@ -940,10 +952,12 @@ def _prepare_dflash_inputs_kernel(
         PAD_SLOT_ID,
     )
 
-    tl.store(out_input_ids_ptr + query_idx, input_id, mask=is_query)
-    tl.store(out_is_padding_ptr + query_idx, False, mask=is_query)
+    tl.store(out_input_ids_ptr + query_idx, input_id, mask=shared & is_query)
+    tl.store(out_is_padding_ptr + query_idx, False, mask=shared & is_query)
     clamped_query_pos = tl.minimum(query_pos, max_model_len - 1)
-    tl.store(out_query_positions_ptr + query_idx, clamped_query_pos, mask=is_query)
+    tl.store(
+        out_query_positions_ptr + query_idx, clamped_query_pos, mask=shared & is_query
+    )
     tl.store(out_query_slot_mapping_ptr + query_idx, q_slot, mask=is_query)
 
     # --- Sample indices / positions / idx_mapping ---
@@ -952,14 +966,14 @@ def _prepare_dflash_inputs_kernel(
     # query_pos + 1). Otherwise (fill-in layout) the anchor is the bonus token and
     # only the mask tokens at offsets > 0 are sampled from, each AT its own position.
     sample_off = 0 if SAMPLE_FROM_ANCHOR else 1
-    is_sample = is_query & (query_off >= sample_off)
+    is_sample = shared & is_query & (query_off >= sample_off)
     sample_idx = req_idx * num_speculative_steps + (query_off - sample_off)
     sample_pos = query_pos + 1 if SAMPLE_FROM_ANCHOR else query_pos
     tl.store(out_sample_indices_ptr + sample_idx, query_idx, mask=is_sample)
     tl.store(out_sample_pos_ptr + sample_idx, sample_pos, mask=is_sample)
     tl.store(out_sample_idx_mapping_ptr + sample_idx, req_state_idx, mask=is_sample)
 
-    if block_idx == 0:
+    if shared & (block_idx == 0):
         tl.store(out_query_start_loc_ptr + req_idx, query_base)
         # seq_lens is the absolute sequence length the draft attention
         # reads up to (context + query), not just the count of accepted
@@ -977,11 +991,17 @@ def _prepare_dflash_inputs_kernel(
         tl.store(out_seeds_ptr + req_state_idx, tl.load(seeds_ptr + req_state_idx))
 
 
+# Group tables of prepare_dflash_inputs, by their rows (persistent buffers).
+_group_tables: dict[tuple, torch.Tensor] = {}
+
+
 def prepare_dflash_inputs(
     input_buffers: InputBuffers,
-    query_slot_mapping: torch.Tensor,
+    # One per draft KV cache group: [max_num_tokens]
+    query_slot_mappings: Sequence[torch.Tensor],
     context_positions: torch.Tensor,
-    context_slot_mapping: torch.Tensor,
+    # One per draft KV cache group: [max_num_tokens]
+    context_slot_mappings: Sequence[torch.Tensor],
     sample_indices: torch.Tensor,
     sample_pos: torch.Tensor,
     sample_idx_mapping: torch.Tensor,
@@ -1000,10 +1020,10 @@ def prepare_dflash_inputs(
     input_temperature: torch.Tensor,
     # [max_num_reqs]
     input_seeds: torch.Tensor,
-    # [max_num_reqs, max_num_blocks]
-    block_table: torch.Tensor,
-    block_size: int,
-    block_stride: int,
+    # One per draft KV cache group: [max_num_reqs, max_num_blocks]
+    block_tables: Sequence[torch.Tensor],
+    block_sizes: Sequence[int],
+    block_strides: Sequence[int],
     cp_rank: int,
     cp_size: int,
     cp_interleave: int,
@@ -1025,15 +1045,29 @@ def prepare_dflash_inputs(
     max_tokens_per_req = max_target_query_len + num_query_per_req
     BLOCK_SIZE = 128
     num_blocks = triton.cdiv(max_tokens_per_req, BLOCK_SIZE)
-    _prepare_dflash_inputs_kernel[(num_reqs + _NUM_PAD_PROGRAMS, num_blocks)](
+    rows = tuple(
+        (q.data_ptr(), c.data_ptr(), t.data_ptr(), t.stride(0), size, stride)
+        for q, c, t, size, stride in zip(
+            query_slot_mappings,
+            context_slot_mappings,
+            block_tables,
+            block_sizes,
+            block_strides,
+            strict=True,
+        )
+    )
+    group_table = _group_tables.get(rows)
+    if group_table is None:
+        group_table = torch.tensor(rows, dtype=torch.int64, device=last_sampled.device)
+        _group_tables[rows] = group_table
+    grid = (num_reqs + _NUM_PAD_PROGRAMS, num_blocks, len(rows))
+    _prepare_dflash_inputs_kernel[grid](
         input_buffers.input_ids,
         input_buffers.positions,
         input_buffers.is_padding,
         input_buffers.query_start_loc,
         input_buffers.seq_lens,
-        query_slot_mapping,
         context_positions,
-        context_slot_mapping,
         sample_indices,
         sample_pos,
         sample_idx_mapping,
@@ -1048,11 +1082,8 @@ def prepare_dflash_inputs(
         num_rejected,
         input_temperature,
         input_seeds,
-        block_table,
-        block_table.stride(0),
+        group_table,
         parallel_drafting_token_id,
-        block_size,
-        block_stride,
         num_query_per_req,
         num_speculative_steps,
         max_num_reqs,
