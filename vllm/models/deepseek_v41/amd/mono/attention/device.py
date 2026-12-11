@@ -39,6 +39,9 @@ UNIT_SCALE = 127  # E8M0 code of 1.0
 FLT_MIN = 1.1754943508222875e-38
 
 POLL_MAX = 12  # mailbox pairs polled a batch
+# a dead poll lane's load (`Mailbox.poll`): out of bounds, zeros, no traffic
+DEAD_BOUND = 1 << 30
+DEAD_WORD = 3 << 28
 
 
 def traced(fn):
@@ -431,40 +434,46 @@ class Mailbox:
         )
 
     def poll(self, specs, batch=POLL_MAX):
-        """Batched poll of `specs` = [(base, pair index, npairs in {1, 2})]: all
-        re-loaded while any tag is stale. Returns the value words."""
+        """Batched poll of `specs` = [(base, pair index, npairs in {1, 2}[,
+        live])]: all re-loaded while any tag is stale. Returns the value words.
+        A spec's `live` false: the lane neither loads it (`DEAD_WORD`) nor
+        waits on its tags."""
         if const_expr(len(specs) == 0):
             return []
         if const_expr(len(specs) > batch):
             return self.poll(specs[:batch], batch) + self.poll(specs[batch:], batch)
         tag = self.tag
+        lives = [sp[3] if len(sp) > 3 else None for sp in specs]
 
         def load_all():
             words = []
-            for b, i, n in specs:
+            for (b, i, n, *_), lv in zip(specs, lives):
+                at, r = fx.Int32(i) * 2, rsrc(b)
+                if const_expr(lv is not None):
+                    at = lv.select(at, fx.Int32(DEAD_WORD))
+                    r = rsrc(b, fx.Int64(DEAD_BOUND))
                 w = fx.Vector(
                     bo.buffer_load(
-                        rsrc(b),
-                        fx.Int32(i) * 2,
-                        vec_width=2 * n,
-                        dtype=T.i32,
-                        cache_modifier=CM_DEV,
+                        r, at, vec_width=2 * n, dtype=T.i32, cache_modifier=CM_DEV
                     )
                 )
                 words += [w[e] for e in range(2 * n)]
             return fx.Vector.from_elements(words, fx.Int32)
 
-        nw = sum(2 * n for _, _, n in specs)
-
         def pending(v):
-            bad = v[1] != tag
-            for e in range_constexpr(3, nw, 2):
-                bad = bad | (v[e] != tag)
+            bad, e = None, 0
+            for (_, _, n, *_), lv in zip(specs, lives):
+                for q in range(n):
+                    b = v[e + 2 * q + 1] != tag
+                    if lv is not None:
+                        b = b & lv
+                    bad = b if bad is None else bad | b
+                e += 2 * n
             return bad
 
         v = _spin(load_all, pending)
         outs, e = [], 0
-        for _, _, n in specs:
+        for _, _, n, *_ in specs:
             outs.append([v[e + 2 * q] for q in range(n)])
             e += 2 * n
         return outs
@@ -502,10 +511,48 @@ def memrealtime():
 @traced
 def stamp(c, point):
     """A timeline build's stamp: thread 0 of the CTA stores the clock at
-    `point` (`c["tl"]` [BLOCKS, points] i64; None: not a timeline build)."""
+    `point` (`c["tl"]` [BLOCKS, points] i64; None: not a timeline build).
+    With `c["tls"]` (K1) into LDS, copied out by `stamp_flush` at the end: a
+    global store here would hold up wave 0's next vmcnt wait by its ack."""
     if const_expr(c.get("tl") is None):
+        return
+    if const_expr(c.get("tls") is not None):
+        if c["tid"] == 0:
+            now = memrealtime()
+            fx.ptr_store(
+                fx.Vector.from_elements([fx.Int32(now), fx.Int32(now >> 32)], fx.Int32),
+                c["tls"] + 2 * point,
+            )
         return
     if c["tid"] == 0:
         t = memrealtime()
         w = fx.Vector.from_elements([fx.Int32(t), fx.Int32(t >> 32)], fx.Int32)
         bo.buffer_store(w, rsrc(c["tl"]), (c["bid"] * c["tl_points"] + point) * 2)
+
+
+@traced
+def stamp_init(c):
+    """Zero the LDS stamps (`stamp`): a point this CTA does not reach stays 0."""
+    if const_expr(c.get("tls") is None):
+        return
+    if c["tid"] == 0:
+        for p in range_constexpr(c["tl_points"]):
+            fx.ptr_store(
+                fx.Vector.from_elements([fx.Int32(0), fx.Int32(0)], fx.Int32),
+                c["tls"] + 2 * p,
+            )
+
+
+@traced
+def stamp_flush(c):
+    """The LDS stamps (`stamp`) to the CTA's record."""
+    if const_expr(c.get("tls") is None):
+        return
+    if c["tid"] == 0:
+        for p in range_constexpr(c["tl_points"]):
+            w = fx.Vector(
+                fx.ptr_load(
+                    c["tls"] + 2 * p, result_type=fx.Vector.make_type(2, fx.Int32)
+                )
+            )
+            bo.buffer_store(w, rsrc(c["tl"]), (c["bid"] * c["tl_points"] + p) * 2)

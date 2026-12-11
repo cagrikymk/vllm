@@ -17,7 +17,8 @@ kernel start, before it waits on anything; the stages:
            QKVP
     qkv    (S): the halves summed -> bf16; q_norm -> bf16 -> MXFP8 -> QX8
            (published, a flag a token); kv_norm -> bf16 -> GPT-J RoPE -> bf16
-           -> the fp8_ds_mla record at the token's slot
+           -> the fp8_ds_mla record at the token's slot (tuned: the q and the
+           kv halves as tasks on CTAs of their own, `stage_qkv_half`)
     wq_b   (H x 512 / 16, 16 rows): QX8 times wq_b -> bf16 -> GPT-J RoPE of
            each head's dims 448.. -> q (global, bf16)
 
@@ -58,6 +59,7 @@ from .device import (
     mx_mul,
     rsrc,
     stamp,
+    stamp_init,
     tile_map,
     traced,
     xshfl,
@@ -103,7 +105,15 @@ XH = HIDDEN // WQKV_KPARTS  # a K half's values
 XH_COLS = XH // 8 // 2  # 16 B items (8 values) a half of a K half
 XH_RPR = THREADS // XH_COLS  # half-rows a round
 XQ_ITEMS = XH // 8  # an xq unit's 16 B items (one a thread)
-FRONT_POINTS = 6  # start, kt done, wqkv done, qkv done, wq_b done, (spare)
+# A timeline K1's points: 0 start, 1 kt done, 2 wqkv done, 3 qkv done, 4 wq_b
+# done; the seam's (`layer._k1_body`, `seam.tl_mark`): 5 slice partials landed
+# (the merged launch's MoE partials), 6 slice done, 7 norm row landed, 8 X8
+# published, 9 gate partials landed, 10 gate done, 15 seam done, 16 norm done,
+# 22 slice layer input put, 23 norm X8 drained; and the front's hand-offs: 11
+# wqkv X8 ready, 12 q / kv partials landed, 13 wq_b QX8 ready, 14 wqkv loads
+# issued, 17 QX8 stored, 18 QX8 published, 19 wq_b rows in LDS, 20 wqkv rows
+# in LDS, 21 q / kv stage start
+FRONT_POINTS = 24
 
 
 @dataclass(frozen=True, slots=True)
@@ -335,15 +345,19 @@ def stage_qkv(c, t):
     cs = is_rope.select(ld_f32(a["cos_sin"], pos * ROPE + jj), fx.Float32(1.0))
     sn = is_rope.select(ld_f32(a["cos_sin"], pos * ROPE + HALF + jj), fx.Float32(0.0))
     if const_expr(c["tuned"]):
-        # the partials as 16 B (two-pair) loads: one poll batch, one round trip
-        # (threads past the q columns read the last ones, their values unused)
+        # the partials as 16 B (two-pair) loads: one poll batch, one round trip;
+        # threads past the q columns, and threads 256.., load none they would
+        # not use
         q0 = fx.min(tt * 8, Q_RANK - 8)
+        qlive = tid < Q_RANK // 8
+        stamp(c, 21)
         specs = []
         for p in range_constexpr(2):
             r = (p * s + t) * QKV_ROWS
-            specs += [(c["qkvp"], r + q0 + 2 * m, 2) for m in range(4)]
-            specs += [(c["qkvp"], r + Q_RANK + tt * 2, 2)]
+            specs += [(c["qkvp"], r + q0 + 2 * m, 2, qlive) for m in range(4)]
+            specs += [(c["qkvp"], r + Q_RANK + tt * 2, 2, mine)]
         got = [w for pair in c["mb"].poll(specs) for w in pair]  # [p][10 words]
+        stamp(c, 12)
         vals = [
             bf16_round(got[j].bitcast(fx.Float32) + got[10 + j].bitcast(fx.Float32))
             for j in range(10)
@@ -439,7 +453,9 @@ def stage_qkv(c, t):
     if const_expr(c["tuned"]):
         # QX8 is all wq_b waits on: its flags before the kv record (K2 reads
         # that, past the launch boundary), whose quant and stores follow
+        stamp(c, 17)
         publish(c, c["qrdy"], t, flag_stride(c["S"]))
+        stamp(c, 18)
     # kv: this thread's pair (2 tt, 2 tt + 1)
     kn = [bf16_round((xk[j] * rk) * kw[j]) for j in range(2)]
     if const_expr(c["plain_fp8_kv"]):
@@ -491,6 +507,182 @@ def stage_qkv(c, t):
                 gstore(sc, fx.Vector.from_elements([w0, w1], fx.Int32), words=2)
     if const_expr(not c["tuned"]):
         publish(c, c["qrdy"], t)
+
+
+@traced
+def stage_qkv_half(c, t, kv):
+    """`stage_qkv` (tuned) as two tasks on two CTAs: the q norm -> QX8 (`kv`
+    False; QX8 is what every wq_b task waits on) or the kv norm -> RoPE -> the
+    record (`kv` True), so the q task runs only the q part. Each takes the
+    same lanes, sums, quants and stores as `stage_qkv`."""
+    tid, lane, wave, red = c["tid"], c["lane"], c["wave"], c["red"]
+    a, s = c["args"], c["S"]
+    tt = fx.min(tid, 255)
+    mine = tid < 256
+    if const_expr(not kv):
+        qc = [fx.min(tt * 8 + j, Q_RANK - 1) for j in range(8)]
+        qw = [c["ldbf"](a["qn_w"], qc[j]) for j in range(8)]
+        q0 = fx.min(tt * 8, Q_RANK - 8)
+        qlive = tid < Q_RANK // 8
+        stamp(c, 21)
+        specs = []
+        for p in range_constexpr(2):
+            r = (p * s + t) * QKV_ROWS
+            specs += [(c["qkvp"], r + q0 + 2 * m, 2, qlive) for m in range(4)]
+        got = [w for pair in c["mb"].poll(specs) for w in pair]  # [p][8 words]
+        stamp(c, 12)
+        vals = [
+            bf16_round(got[j].bitcast(fx.Float32) + got[8 + j].bitcast(fx.Float32))
+            for j in range(8)
+        ]
+        xq = [((tt * 8 + j) < Q_RANK).select(vals[j], fx.Float32(0.0)) for j in range(8)]
+        ssq = xq[0] * xq[0]
+        for j in range_constexpr(1, 8):
+            ssq = ssq + xq[j] * xq[j]
+        ssq = butterfly(ssq, (32, 16, 8, 4, 2, 1))
+        if (lane == 0) & mine:
+            fx.ptr_store(ssq, red + wave)
+        gpu.barrier()
+        tq = (fx.ptr_load(red + 0) + fx.ptr_load(red + 1)) + (
+            fx.ptr_load(red + 2) + fx.ptr_load(red + 3)
+        )
+        rq = hw_rsq(
+            div_rn(tq, fx.Float32(float(Q_RANK)), fx.Float32(1.0 / Q_RANK))
+            + fx.Float32(EPS)
+        )
+        # q: bf16 normed row, then vLLM's MXFP8 (a 32-group = 4 threads)
+        ys = [bf16_round((xq[j] * rq) * qw[j]) for j in range(8)]
+        amax = abs(ys[0])
+        for y in ys[1:]:
+            amax = fx.max(amax, abs(y))
+        code = mx_code(butterfly(amax, (1, 2), fx.max))
+        mul = mx_mul(code)
+        if const_expr(c.get("qx", False)):
+            # 4 groups' E8M0 codes as one dword (QX8B), the scales of the indexer's
+            # MXFP8 input
+            word = butterfly(code << (((tt >> 2) & 3) * 8), (4, 8))
+            if mine & (tt * 8 < Q_RANK) & ((tt & 15) == 0):
+                bo.buffer_store(
+                    word,
+                    rsrc(c["qx8b"]),
+                    t * (Q_RANK // 128) + (tt >> 4),
+                    cache_modifier=CM_DEV,
+                )
+        if const_expr(c.get("index", False)):  # noqa: SIM102
+            # the bf16 qr, vLLM's indexer's input
+            if mine & (tt * 8 < Q_RANK):
+                words = [
+                    fx.Vector.from_elements([ys[2 * i], ys[2 * i + 1]], fx.Float32)
+                    .to(fx.BFloat16)
+                    .bitcast(fx.Int32)[0]
+                    for i in range(4)
+                ]
+                bo.buffer_store(
+                    fx.Vector.from_elements(words, fx.Int32),
+                    rsrc(a["qr_out"]),
+                    t * (Q_RANK // 2) + 4 * tt,
+                )
+        if mine & (tt * 8 < Q_RANK):
+            w0 = fp8_pack4(*[clamp_fp8(ys[i] * mul) for i in range(4)])
+            w1 = fp8_pack4(*[clamp_fp8(ys[4 + i] * mul) for i in range(4)])
+            bo.buffer_store(
+                fx.Vector.from_elements([w0, w1], fx.Int32),
+                rsrc(c["qx8"]),
+                t * QX_WORDS + 2 * tt,
+                cache_modifier=CM_DEV,
+            )
+            if tt % 4 == 0:
+                bo.buffer_store(
+                    code,
+                    rsrc(c["qx8s"]),
+                    t * (Q_RANK // 32) + tt // 4,
+                    cache_modifier=CM_DEV,
+                )
+        stamp(c, 17)
+        publish(c, c["qrdy"], t, flag_stride(c["S"]))
+        stamp(c, 18)
+    else:
+        kw = [c["ldbf"](a["kvn_w"], tt * 2 + j) for j in range(2)]
+        pos = ld_i32(a["pos"], 2 * t)
+        slot = ld_i32(a["slot"], 2 * t)
+        jr = tt - NOPE // 2
+        is_rope = jr >= 0
+        jj = fx.max(jr, 0)
+        cs = is_rope.select(ld_f32(a["cos_sin"], pos * ROPE + jj), fx.Float32(1.0))
+        sn = is_rope.select(
+            ld_f32(a["cos_sin"], pos * ROPE + HALF + jj), fx.Float32(0.0)
+        )
+        stamp(c, 21)
+        specs = [
+            (c["qkvp"], (p * s + t) * QKV_ROWS + Q_RANK + tt * 2, 2, mine)
+            for p in range(2)
+        ]
+        got = [w for pair in c["mb"].poll(specs) for w in pair]  # [p][2 words]
+        stamp(c, 12)
+        xk = [
+            bf16_round(got[j].bitcast(fx.Float32) + got[2 + j].bitcast(fx.Float32))
+            for j in range(2)
+        ]
+        ssk = butterfly(xk[0] * xk[0] + xk[1] * xk[1], (32, 16, 8, 4, 2, 1))
+        if (lane == 0) & mine:
+            fx.ptr_store(ssk, red + 4 + wave)
+        gpu.barrier()
+        tk = (fx.ptr_load(red + 4) + fx.ptr_load(red + 5)) + (
+            fx.ptr_load(red + 6) + fx.ptr_load(red + 7)
+        )
+        rk = hw_rsq(
+            div_rn(tk, fx.Float32(float(KV_DIM)), fx.Float32(1.0 / KV_DIM))
+            + fx.Float32(EPS)
+        )
+        # kv: this thread's pair (2 tt, 2 tt + 1)
+        kn = [bf16_round((xk[j] * rk) * kw[j]) for j in range(2)]
+        if const_expr(c["plain_fp8_kv"]):
+            store_plain_row(c, kn, cs, sn, slot, mine, tt)
+        else:
+            e0 = bf16_round(kn[0] * cs - kn[1] * sn)
+            e1 = bf16_round(kn[0] * sn + kn[1] * cs)
+            # record quant of the nope dims: a 64-block = 32 threads (half a wave).
+            # On gfx942 FP8_MAX is 224: vLLM's gfx942 cache writer and reader use
+            # FNUZ records with that maximum.
+            amax = butterfly(fx.max(abs(e0), abs(e1)), (1, 2, 4, 8, 16), fx.max)
+            rcode = ceil_exp(
+                div_rn(
+                    fx.max(amax, fx.Float32(1e-4)),
+                    fx.Float32(FP8_MAX),
+                    fx.Float32(1.0 / FP8_MAX),
+                )
+            )
+            inv = mx_mul(rcode)
+            q0 = clamp_fp8(e0 * inv)
+            q1 = clamp_fp8(e1 * inv)
+            n0 = xshfl(q0, 1)
+            n1 = xshfl(q1, 1)
+            word = fp8_pack4(q0, q1, n0, n1)
+            rope_word = (
+                fx.Vector.from_elements([e0, e1], fx.Float32)
+                .to(fx.BFloat16)
+                .bitcast(fx.Int32)[0]
+            )
+            blk = a["swa_block"]
+            sblock = slot // blk
+            soff = slot % blk
+            base = a["swa"] + fx.Int64(sblock) * fx.Int64(a["swa_stride"])
+            rec = base + fx.Int64(soff * DATA)
+            if mine & (tt % 32 == 0) & (tt < NOPE // 2):
+                fx.ptr_store(rcode.bitcast(fx.Float32), red + 8 + tt // 32)
+            gpu.barrier()
+            if mine & (slot >= 0):
+                if tt < NOPE // 2:
+                    if tt % 2 == 0:
+                        gstore(rec + fx.Int64(2 * tt), word, words=1)
+                else:
+                    gstore(rec + fx.Int64(NOPE + 4 * (tt - NOPE // 2)), rope_word, words=1)
+                if tt == 0:
+                    sb = [fx.ptr_load(red + 8 + b).bitcast(fx.Int32) for b in range(7)]
+                    s0 = sb[0] | (sb[1] << 8) | (sb[2] << 16) | (sb[3] << 24)
+                    s1 = sb[4] | (sb[5] << 8) | (sb[6] << 16)
+                    sc = base + fx.Int64(blk * DATA + soff * 8)
+                    gstore(sc, fx.Vector.from_elements([s0, s1], fx.Int32), words=2)
 
 
 @traced
@@ -590,10 +782,23 @@ def stage_wqb(c, task0, bops, t0, n, rope, settle=False):
 # ---------------------------------------------------------------- kernel
 
 
-def front_lds(s: int, d: Dims):
-    """K1's LDS (the attention front's stages)."""
+def front_lds(s: int, d: Dims, timeline: bool = False):
+    """K1's LDS (the attention front's stages); a timeline build's stamps
+    (`device.stamp`) last, past the seam's LDS, which K1 runs first."""
     rows = tile_rows(s)
     wqb_per_cta = d.wqb_tasks // BLOCKS
+    if timeline:
+
+        @fx.struct
+        class FrontLdsTl:
+            red: fx.Array[fx.Float32, wqb_per_cta * RED + 16, 16]
+            qxl: fx.Array[fx.Int32, rows * lds_row(QX_WORDS), 16]
+            qxsl: fx.Array[fx.Int32, rows * lds_row(Q_RANK // 32), 16]
+            xl: fx.Array[fx.Int32, rows * lds_row(KWORDS), 16]
+            xsl: fx.Array[fx.Int32, rows * lds_row(KGROUPS), 16]
+            tls: fx.Array[fx.Int32, 2 * FRONT_POINTS, 16]
+
+        return FrontLdsTl
 
     @fx.struct
     class FrontLds:
@@ -663,6 +868,7 @@ def run_front(c, key, bid, x8_given=False, before_wqkv=None, after_wqkv=None):
     xq_stage = s > TILE and not x8_given
     xq_units = WQKV_KPARTS * s
     xq_per = (xq_units + n_free - 1) // n_free
+    stamp_init(c)
     stamp(c, 0)
 
     # ---- Loads complete in issue order, so every CTA issues its latency-
@@ -699,8 +905,10 @@ def run_front(c, key, bid, x8_given=False, before_wqkv=None, after_wqkv=None):
         nsteps=KSTEPS,
         pred=has_wqkv,
     )
+    stamp(c, 14)
     if const_expr(after_wqkv is not None):
         after_wqkv()
+    stamp(c, 15)
     if const_expr(xq_stage):  # noqa: SIM102 (a build-time and a run-time test)
         if is_free:
             for i in range_constexpr(xq_per):
@@ -745,12 +953,15 @@ def run_front(c, key, bid, x8_given=False, before_wqkv=None, after_wqkv=None):
             await_flags(
                 c, c["xrdy"], s, lambda u: on_copy(xcopy, WQKV_KPARTS * u) + part
             )
+            stamp(c, 11)
             xw = (c["x8"], c["x8s"], X_WORDS, part * KWORDS)
             xg = (KWORDS, X_GROUPS, part * KGROUPS, KGROUPS)
             regs = rows_loads(c, *xw, *xg, tiles[0][0], tiles[0][1], pred=has_wqkv)
             for ti in range_constexpr(len(tiles)):
                 t0, n = tiles[ti]
                 rows_store(c, regs, KWORDS, KGROUPS, c["xl"], c["xsl"], n)
+                if const_expr(ti == 0):
+                    stamp(c, 20)
                 if const_expr(ti + 1 < len(tiles)):
                     t1, n1 = tiles[ti + 1]
                     regs = rows_loads(c, *xw, *xg, t1, n1, pred=has_wqkv)
@@ -783,9 +994,19 @@ def run_front(c, key, bid, x8_given=False, before_wqkv=None, after_wqkv=None):
             stage_wqkv(c, task, part, kops, t0, n, has_wqkv)
     stamp(c, 2)
 
-    # ---- q / kv norms, KV insert
+    # ---- q / kv norms, KV insert. Tuned, while they fit: the q norms on
+    # CTAs n_wqkv + t (QX8, which every wq_b task waits on) and the kv norms
+    # + insert on CTAs n_wqkv + 3 S + t, past the gates and the norms
+    # (`layer._k1_tasks`), so the q task runs only its part.
+    halves = key.tuned and n_wqkv + 4 * s <= BLOCKS
     for t in range(first_task(bid, QKV0), s, BLOCKS):
-        stage_qkv(c, t)
+        if const_expr(halves):
+            stage_qkv_half(c, t, kv=False)
+        else:
+            stage_qkv(c, t)
+    if const_expr(halves):
+        for t in range(first_task(bid, n_wqkv + 3 * s), s, BLOCKS):
+            stage_qkv_half(c, t, kv=True)
     stamp(c, 3)
 
     # ---- wq_b: every task's rows of a token tile at a time, the next
@@ -793,11 +1014,14 @@ def run_front(c, key, bid, x8_given=False, before_wqkv=None, after_wqkv=None):
     ropes = [wqb_rope(c, wqb_task, poss[ti], tiles[ti][1]) for ti in range(len(tiles))]
     qcopy = flag_copy(c, bid, flag_stride(s))
     await_flags(c, c["qrdy"], s, lambda u: on_copy(qcopy, u))
+    stamp(c, 13)
     qx = (c["qx8"], c["qx8s"], QX_WORDS, 0, QX_WORDS, Q_RANK // 32, 0, Q_RANK // 32)
     regs = rows_loads(c, *qx, *tiles[0])
     for ti in range_constexpr(len(tiles)):
         t0, n = tiles[ti]
         rows_store(c, regs, QX_WORDS, Q_RANK // 32, c["qxl"], c["qxsl"], n)
+        if const_expr(ti == 0):
+            stamp(c, 19)
         if const_expr(ti + 1 < len(tiles)):
             regs = rows_loads(c, *qx, *tiles[ti + 1])
         settle = key.tuned and ti + 1 < len(tiles)

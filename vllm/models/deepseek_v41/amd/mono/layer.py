@@ -33,6 +33,7 @@ from .attention.device import (
     kernel_symbol,
     memrealtime,
     rsrc,
+    stamp_flush,
 )
 from .attention.plan import (
     COPIES,
@@ -347,6 +348,7 @@ def publish_x8(c, t):
     """Token t's two XRDY flags (one a wqkv K half) once its X8 / X8S landed."""
     rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
+    mb_front.stamp(c, 23)
     if const_expr(c["tuned"]):
         # every copy (``plan.COPIES``): thread 2 j + h copy j's flag of half h
         if c["tid"] < 2 * COPIES:
@@ -366,6 +368,10 @@ def _k1_tasks(key: MonoBuild):
         # the gates on CTAs without a wqkv part (past the front's key-table /
         # qkv CTAs) while they fit: on a wqkv CTA a gate holds up its partials
         GATE0 = n_wqkv + s
+        if n_wqkv + 3 * s <= BLOCKS:
+            # the norms past them, also without a wqkv part: on a wqkv CTA
+            # the norm's poll would wait behind the CTA's wqkv weights
+            NORM0 = n_wqkv + 2 * s
     assert GATE0 + s <= BLOCKS
     return NORM0, GATE0
 
@@ -385,7 +391,24 @@ def _k1_lds(key: MonoBuild):
         rl: fx.Array[fx.Float32, s * stride, 16]
         fl: fx.Array[fx.Float32, seam.MIX * stride, 16]
 
-    return SeamLds, mb_front.front_lds(s, Dims(key.tp))
+    if key.timeline:
+        # the front's LDS stamps lie past the seam's LDS (16 B aligned fields)
+        d = Dims(key.tp)
+        rows = min(s, mb_front.TILE)
+        seam_bytes = sum(
+            -(-4 * n // 16) * 16
+            for n in (seam.red_words(s, key.tuned_front), s * stride, seam.MIX * stride)
+        )
+        front_bytes = 4 * (
+            (d.wqb_tasks // BLOCKS) * mb_front.RED
+            + 16
+            + rows * mb_front.lds_row(mb_front.QX_WORDS)
+            + rows * mb_front.lds_row(mb_front.Q_RANK // 32)
+            + rows * mb_front.lds_row(mb_front.KWORDS)
+            + rows * mb_front.lds_row(mb_front.KGROUPS)
+        )
+        assert front_bytes >= seam_bytes, (front_bytes, seam_bytes)
+    return SeamLds, mb_front.front_lds(s, Dims(key.tp), key.timeline)
 
 
 @traced
@@ -481,6 +504,8 @@ def _k1_body(
         ca[region] = sreg(scratch, layout[region][0], region)
     if const_expr(key.timeline):
         c["tl"], c["tl_points"] = A["tl"], mb_front.FRONT_POINTS
+        c["tls"] = front_view().tls.ptr
+        ca["tl_mark"] = lambda p: mb_front.stamp(c, p)
 
     def seam_slice():
         for task in range(first_task(bid, 0), SLICES, BLOCKS):
@@ -490,6 +515,7 @@ def _k1_body(
                 seam.stage_reduce_slice(ca, task, reduce=False)
             else:
                 seam.stage_slice(ca, task)
+            mb_front.stamp(c, 6)
         gpu.barrier()
 
     def store(*v):
@@ -500,14 +526,18 @@ def _k1_body(
     def seam_rest():
         for t in range(first_task(bid, NORM0), s, BLOCKS):
             seam.stage_norm(ca, t, store)
+            mb_front.stamp(c, 16)
             publish_x8(c, t)
+            mb_front.stamp(c, 8)
         for t in range(first_task(bid, GATE0), s, BLOCKS):
             seam.stage_gate(ca, t)
+            mb_front.stamp(c, 10)
         gpu.barrier()
 
     mb_front.run_front(
         c, fkey, bid, x8_given=True, before_wqkv=seam_slice, after_wqkv=seam_rest
     )
+    stamp_flush(c)
 
 
 def build_mono_k1(key: MonoBuild):

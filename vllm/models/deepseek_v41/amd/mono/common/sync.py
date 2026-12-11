@@ -24,6 +24,11 @@ from vllm.models.deepseek_v41.amd.mono.common.ops import (
 )
 
 POLL_MAX = 12  # mailbox specs polled per batch (bounds live registers)
+# A poll spec's lane that needs none of it (`live` false) loads at this i32
+# index of a buffer bounded at DEAD_BOUND bytes: out of bounds, so zeros and no
+# memory traffic (mailbox regions are far smaller than the bound)
+DEAD_BOUND = 1 << 30
+DEAD_WORD = 3 << 28
 
 
 @traced
@@ -134,12 +139,13 @@ class Mailbox:
         )
 
     def poll(self, specs, batch=POLL_MAX, mixed=False, between=None):
-        """Batched poll of pairs `specs` = [(Addr, pair index, npairs in {1, 2})],
-        all of one space.
+        """Batched poll of pairs `specs` = [(Addr, pair index, npairs in {1, 2}
+        [, live])], all of one space.
 
         All pairs are re-loaded together while any tag is stale, so a batch costs
-        one round trip after its last producer lands. Returns the value words
-        (with `between`, also its result: `_spin_first`)."""
+        one round trip after its last producer lands. A spec's `live` false: the
+        lane neither loads it (`DEAD_WORD`) nor waits on its tags. Returns the
+        value words (with `between`, also its result: `_spin_first`)."""
         assert between is None or 0 < len(specs) <= batch
         if const_expr(len(specs) == 0):
             return []
@@ -147,19 +153,24 @@ class Mailbox:
             return self.poll(specs[:batch], batch, mixed) + self.poll(
                 specs[batch:], batch, mixed
             )
-        spaces = {a.space for a, _, _ in specs}
+        spaces = {sp[0].space for sp in specs}
         assert mixed or len(spaces) == 1, f"one poll batch spans {spaces}"
-        cms = [_SCOPE_CM[a.space] for a, _, _ in specs]
-        bases = [a.value for a, _, _ in specs]
+        cms = [_SCOPE_CM[sp[0].space] for sp in specs]
+        bases = [sp[0].value for sp in specs]
+        lives = [sp[3] if len(sp) > 3 else None for sp in specs]
         tag = self.tag
 
         def load_all():
             words = []
-            for b, cm, (_, i, n) in zip(bases, cms, specs):
+            for b, cm, (_, i, n, *_), lv in zip(bases, cms, specs, lives):
+                at, r = fx.Int32(i) * 2, rsrc(b)
+                if const_expr(lv is not None):
+                    at = lv.select(at, fx.Int32(DEAD_WORD))
+                    r = rsrc(b, fx.Int64(DEAD_BOUND))
                 w = fx.Vector(
                     bo.buffer_load(
-                        rsrc(b),
-                        fx.Int32(i) * 2,
+                        r,
+                        at,
                         vec_width=2 * n,
                         dtype=T.i32,
                         cache_modifier=cm,
@@ -168,12 +179,15 @@ class Mailbox:
                 words += [w[e] for e in range(2 * n)]
             return fx.Vector.from_elements(words, fx.Int32)
 
-        nw = sum(2 * n for _, _, n in specs)
-
         def pending(v):
-            bad = v[1] != tag
-            for e in range_constexpr(3, nw, 2):
-                bad = bad | (v[e] != tag)
+            bad, e = None, 0
+            for (_, _, n, *_), lv in zip(specs, lives):
+                for q in range(n):
+                    b = v[e + 2 * q + 1] != tag
+                    if lv is not None:
+                        b = b & lv
+                    bad = b if bad is None else bad | b
+                e += 2 * n
             return bad
 
         if const_expr(between is not None):
@@ -181,7 +195,7 @@ class Mailbox:
         else:
             v = _spin(load_all, pending)
         outs, e = [], 0
-        for _, _, n in specs:
+        for _, _, n, *_ in specs:
             outs.append([v[e + 2 * q] for q in range(n)])
             e += 2 * n
         if const_expr(between is not None):

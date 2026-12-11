@@ -106,6 +106,13 @@ def lane_f32(v, src):
     return lane_gather(v.bitcast(fx.Int32), src).bitcast(fx.Float32)
 
 
+def tl_mark(c, point):
+    """K1's timeline stamp at `point` (`c["tl_mark"]`; absent: none)."""
+    f = c.get("tl_mark")
+    if f is not None:
+        f(point)
+
+
 def pend_value(c, t, col, cc):
     """The owed post's sublayer output at (token t, column col): read from
     `pend`, or where a caller staged it (`pend_lds`, `[token][32]` of this
@@ -318,6 +325,7 @@ def stage_reduce_slice(c, task, reduce=True):
         ]
         if tid < n:
             got = fused["poll"](rspecs + mspecs, nred + MIX // 2, True)
+            tl_mark(c, 5)
             mixes = fused_mixes([w for p in got[nred:] for w in p])
             reduce_slice_quad(c, task, t, col, got[:nred], rw, *mixes, out=fused["out"])
     else:
@@ -337,6 +345,7 @@ def stage_reduce_slice(c, task, reduce=True):
             pw = ld_vec(a["pend"], (t * HIDDEN + col) // 2, 2)
             if tid < n:
                 reduce_slice_quad(c, task, t, col, None, rw, cmv, postv, prev, pw)
+    tl_mark(c, 22)
     if const_expr(not early):
         stage_fl(c, fs)
     gpu.barrier()
@@ -498,6 +507,7 @@ def stage_gate(c, t):
             acc = acc + vals[k][0].bitcast(fx.Float32)
         fx.ptr_store(acc, red + (g * PART + j))
     gpu.barrier()
+    tl_mark(c, 9)
     if wave == 0:
         j = fx.min(lane, MIX - 1)
         mix = fx.ptr_load(red + j)
@@ -573,16 +583,18 @@ def stage_norm(c, t, store, tail_barrier=True):
     xs = []
     if const_expr(c["tuned"]):
         # the norm weights in flight before the row's wait (they do not depend
-        # on it), then the three chunks' pairs in one poll batch: one round trip
+        # on it), then the three chunks' pairs in one poll batch: one round
+        # trip; threads 256.. and columns past the row load and wait on none
         at = [fx.min(cols[ch], HIDDEN - 8) for ch in range(3)]
         wv = [ld_vec(a["norm_w"], at[ch] // 2, 4) for ch in range(3)]
         got = c["poll"](
             [
-                (c["lin"], (t * HIDDEN + at[ch]) // 2 + k, 1)
+                (c["lin"], (t * HIDDEN + at[ch]) // 2 + k, 1, mine & (cols[ch] < HIDDEN))
                 for ch in range(3)
                 for k in range(4)
             ]
         )
+        tl_mark(c, 7)
     for ch in range_constexpr(3):
         base = t * HIDDEN + fx.min(cols[ch], HIDDEN - 8)
         if const_expr(c["tuned"]):
