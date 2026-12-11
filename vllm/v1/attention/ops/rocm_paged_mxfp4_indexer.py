@@ -462,13 +462,29 @@ def _persistent_topk(rows: int, width: int, k: int, out: torch.Tensor) -> bool:
 _MULTIBLOCK_MAX_ROWS = 16
 
 
-def _multiblock_topk(rows: int, width: int, k: int, out: torch.Tensor) -> bool:
-    """Few rows of a dense top-512 wider than the compact pool."""
+def _multiblock_topk(
+    logits: torch.Tensor, lengths: torch.Tensor, out: torch.Tensor, k: int, rows: int
+) -> bool:
+    """Few decode rows of a dense top-512 wider than the compact pool, in the
+    layout the kernel takes (it rejects anything else)."""
+    width = logits.shape[1]
     return (
         k == 512
         and rows <= _MULTIBLOCK_MAX_ROWS
+        and logits.shape[0] <= _MULTIBLOCK_MAX_ROWS
         and 32768 < width <= 1 << 20
+        and logits.dtype == torch.float32
+        and logits.stride(1) == 1
+        and logits.stride(0) % 4 == 0
+        and logits.data_ptr() % 16 == 0
+        and lengths.dtype == torch.int32
+        and lengths.is_contiguous()
+        and lengths.numel() == logits.shape[0]
+        and out.dtype == torch.int32
+        and out.dim() == 2
         and out.stride(1) == 1
+        and out.shape[0] == logits.shape[0]
+        and out.shape[1] >= k
     )
 
 
@@ -493,12 +509,14 @@ def _topk(
     out: torch.Tensor,
     k: int,
     step_rows: int | None = None,
+    decode: bool = False,
 ) -> None:
     """Top-k over each row's [0, lengths[row]); -1 pads rows shorter than k.
 
-    Up to 16 rows, the multi-workgroup kernel takes the top-512 of rows wider
-    than 32768 logits (the dense layers). Below 128 rows, vLLM's persistent
-    kernel (one sampled-threshold workgroup a row on gfx950) is the fastest
+    Up to 16 decode rows (`decode`), the multi-workgroup kernel takes the
+    top-512 of rows wider than 32768 logits (the dense layers) when their
+    layout suits it. Below 128 rows, vLLM's persistent kernel (one
+    sampled-threshold workgroup a row on gfx950) is the fastest
     on the candidate top-k (k = 2048) and on top-512 rows of up to 32768
     logits, and vLLM's per-row kernel on wider ones; from 128 rows on,
     aiter's is. Shape alone decides, so a FULL graph
@@ -510,11 +528,12 @@ def _topk(
     if rows == 0:
         return
     kernel_rows = rows if step_rows is None else step_rows
-    if _multiblock_topk(kernel_rows, width, k, out):
+    flat_lengths = lengths.reshape(-1)
+    if decode and _multiblock_topk(logits, flat_lengths, out, k, kernel_rows):
         # A row over up to 40 workgroups, about one a CU in all.
         torch.ops._C.topk512_multiblock(
             logits,
-            lengths.reshape(-1),
+            flat_lengths,
             out,
             _multiblock_topk_workspace(logits.device),
             min(40, max(8, 256 // kernel_rows)),
@@ -796,6 +815,7 @@ def _dense_decode(layer: _Layer, logits_width: int, candidate_write: bool) -> No
         layer.topk_buffer[:rows, : layer.topk_tokens],
         layer.topk_tokens,
         _decode_step_rows(metadata, rows),
+        decode=True,
     )
 
 

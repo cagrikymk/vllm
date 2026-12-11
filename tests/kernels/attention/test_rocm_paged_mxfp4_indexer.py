@@ -324,8 +324,8 @@ def test_k_store_stays_inside_its_pages(block):
 @pytest.mark.parametrize(
     "rows, width, k",
     # Below 128 rows vLLM's persistent kernel on k=2048 and on rows of up to
-    # 32768; up to 16 rows the multi-workgroup kernel on wider k=512 rows,
-    # vLLM's per-row kernel past that; aiter's from 128 rows on.
+    # 32768, vLLM's per-row kernel on wider ones (and on wide decode rows past
+    # 16); aiter's from 128 rows on. Decode rows: test_multiblock_topk*.
     [
         (8, 4096, 512),
         (8, 16384, 2048),
@@ -387,11 +387,46 @@ def test_multiblock_topk(dist):
             logits[r] = torch.where(logits[r] > 3.1, logits[r], 0.0)
         elif dist == "equal":
             logits[r] = 0.5
-    for call in range(3):
+    for _ in range(3):
         out = torch.full((rows, 512), 7, dtype=torch.int32, device=DEVICE)
-        ops._topk(logits, lengths, out, 512)
+        assert ops._multiblock_topk(logits, lengths, out, 512, rows)
+        ops._topk(logits, lengths, out, 512, decode=True)
         for r in range(rows):
             _assert_topk_ties(out[r], logits[r, : int(lengths[r])], 512)
+
+
+@pytest.mark.parametrize(
+    "layout",
+    ["decode", "prefill", "odd_width", "unaligned", "row_stride", "too_many_rows"],
+)
+def test_multiblock_topk_route(layout, monkeypatch):
+    """_topk takes the multi-workgroup kernel only for decode rows in the
+    layout it accepts (fp32, unit column stride, rows 16-byte aligned, at most
+    16 rows, 32768 < width <= 2^20); any other layout (a prefill chunk's
+    logits of the chunk's own width, a column-offset or strided view) goes to
+    the old kernels and still returns the top-k, never an error."""
+    set_random_seed(0)
+    rows, width = (24 if layout == "too_many_rows" else 6), 65536
+    if layout in ("prefill", "odd_width"):  # _dense_prefill: [t, plan.width]
+        width = 40001
+    base = torch.randn(rows, width + 5, device=DEVICE)
+    if layout == "unaligned":
+        logits = base[:, 1 : width + 1]
+    elif layout == "row_stride":
+        logits = base[:, :width]  # row stride width + 5
+    else:
+        logits = base[:, :width].contiguous()
+    lengths = torch.randint(513, width + 1, (rows,), dtype=torch.int32, device=DEVICE)
+    out = torch.full((rows, 512), 7, dtype=torch.int32, device=DEVICE)
+    calls = []
+    real = torch.ops._C.topk512_multiblock
+    monkeypatch.setattr(
+        torch.ops._C, "topk512_multiblock", lambda *a: calls.append(1) or real(*a)
+    )
+    ops._topk(logits, lengths, out, 512, decode=layout != "prefill")
+    assert bool(calls) == (layout == "decode")
+    for r in range(rows):
+        _assert_topk_ties(out[r], logits[r, : int(lengths[r])], 512)
 
 
 def _assert_packs_from_row_lens(out, md, block_table, block_size):
