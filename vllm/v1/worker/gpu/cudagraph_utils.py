@@ -728,13 +728,16 @@ class ModelCudaGraphManager(CudaGraphManager):
                     aux_hidden_states = []
                 if self.hidden_states is None:
                     self.hidden_states = persistent_like(hidden_states)
-                self.hidden_states[:num_tokens] = hidden_states
                 if self.use_aux_hidden_state_outputs and not self.aux_hidden_states:
                     self.aux_hidden_states = [
                         persistent_like(x) for x in aux_hidden_states
                     ]
-                for i, aux in enumerate(aux_hidden_states):
-                    self.aux_hidden_states[i][:num_tokens] = aux
+                # One launch for all outputs.
+                outs = [self.hidden_states, *self.aux_hidden_states]
+                torch._foreach_copy_(
+                    [x[:num_tokens] for x in outs[: 1 + len(aux_hidden_states)]],
+                    [hidden_states, *aux_hidden_states],
+                )
             else:
                 # Non-last PP rank.
                 assert isinstance(model_output, IntermediateTensors)
