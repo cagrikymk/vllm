@@ -555,7 +555,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
             if row * input_.element_size() % 16 != 0:
                 return None
             input_ = input_.view(-1, row)
-        output = aiter_comm.all_gather_unreg(input_, dim=0 if dim == 0 else -1)
+        # In a graph capture that registers its buffers, peers read the input
+        # in place; otherwise it is copied into AITER's registered pool.
+        output = aiter_comm.custom_all_gather(input_, dim=0 if dim == 0 else -1)
         return output.view(
             input_size[:dim]
             + (self.world_size * input_size[dim],)

@@ -599,7 +599,7 @@ class CommunicatorBenchmark:
             cases.append((inp + self.rank, 1, False, False))
         failures: list[str] = []
         with patch.object(
-            aiter, "all_gather_unreg", wraps=aiter.all_gather_unreg
+            aiter, "custom_all_gather", wraps=aiter.custom_all_gather
         ) as spy:
             for inp, dim, want_aiter, graph_check in cases:
                 tag = f"shape {tuple(inp.shape)} dim {dim}"
