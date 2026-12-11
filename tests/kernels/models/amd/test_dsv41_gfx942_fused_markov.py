@@ -210,3 +210,99 @@ def _check_matches_vllm_loop(monkeypatch, num_reqs, temp):
             f"draft step {k}: the fused launch drew {fused.tolist()}, "
             f"vLLM's sampler draws {drawn.tolist()} from the same logits"
         )
+
+
+def _sharded_worker(rank, tp, init_file, cases):
+    """Rank `rank` of the sharded-chain check: every case runs fused_markov on
+    the full vocabulary, then mono/draft_head.py's sharded launch on this
+    rank's vocab shard, from the same speculator state."""
+    import torch.distributed as dist
+
+    from vllm.models.deepseek_v41.amd import ops
+    from vllm.models.deepseek_v41.amd.mono import draft_head
+    from vllm.models.deepseek_v41.amd.ops import fused_markov
+
+    torch.accelerator.set_device_index(rank)
+    dist.init_process_group(
+        "gloo", init_method=f"file://{init_file}", rank=rank, world_size=tp
+    )
+    ops._monokernel = True
+    ops.enabled.cache_clear()
+    ops.monokernel_cdna3_or_4.cache_clear()
+    nvalid = VOCAB // tp
+    sampler = draft_head.ShardedMarkovSampler(
+        dist.group.WORLD, rank, tp, torch.device("cuda", rank), nvalid, N_SPEC
+    )
+    failures = []
+    for c, (rows, temps, pad) in enumerate(cases):
+        s = _speculator(1.0, seed=c)
+        s.temperature.copy_(torch.tensor(temps * MAX_REQS)[:MAX_REQS])
+        if pad:
+            # a CUDA-graph padding row: no request state
+            s.sample_idx_mapping[N_SPEC : 2 * N_SPEC] = -1
+        hidden = torch.zeros(rows * N_SPEC, 8, device="cuda")
+        s.draft_tokens.fill_(-1)
+        s.draft_logits.values.fill_(float("nan"))
+        assert fused_markov.sample_sequential(s, rows, hidden, hidden)
+        ref_tok, ref_cache = s.draft_tokens.clone(), s.draft_logits.values.clone()
+        s.draft_tokens.fill_(-1)
+        s.draft_logits.values.fill_(float("nan"))
+        num_sample = rows * N_SPEC
+        markov = s.model.model.markov_head
+        sampler.launch(
+            s.model.base[:num_sample, rank * nvalid : (rank + 1) * nvalid],
+            markov.markov_w1.weight,
+            markov.markov_w2.weight,
+            s.input_buffers.input_ids,
+            s._anchor_idx,
+            s.draft_tokens,
+            s.draft_logits.values,
+            s.sample_idx_mapping[:num_sample].view(rows, N_SPEC),
+            s.sample_pos[:num_sample].view(rows, N_SPEC),
+            s.temperature,
+            s.seeds,
+            rows,
+        )
+        torch.accelerator.synchronize()
+        if not torch.equal(ref_tok, s.draft_tokens):
+            failures.append(f"case {c}: draft tokens differ")
+        diff = ref_cache.view(torch.int16) != s.draft_logits.values.view(torch.int16)
+        if diff.any():
+            failures.append(f"case {c}: {int(diff.sum())} cached logits differ")
+    dist.barrier()
+    sampler.close()
+    assert not failures, f"rank {rank}: " + "; ".join(failures)
+
+
+@pytest.mark.parametrize("tp", [2, 4])
+def test_sharded_sampling_matches_fused_markov(tp):
+    """mono/draft_head.py samples probabilistic drafts vocab-sharded across TP
+    ranks. Its draft tokens and its whole draft logits cache, on every rank,
+    must equal fused_markov's bit for bit: the bias is summed the same way and
+    the Gumbel noise is keyed by token id. Consecutive launches cover both
+    staging parities."""
+    import tempfile
+
+    import torch.multiprocessing as mp
+
+    from vllm.platforms.rocm import get_cdna_version
+
+    if get_cdna_version() != 4:
+        pytest.skip("the sharded chain runs on gfx950")
+    if torch.accelerator.device_count() < tp:
+        pytest.skip(f"needs {tp} GPUs")
+    # (rows, temperatures over the request slots, a padding row)
+    cases = [
+        (1, [1.0], False),
+        (1, [0.0], False),
+        (3, [0.0, 0.6, 1.0, 1.5], True),
+        (5, [0.25, 2.0], False),
+        (2, [0.6], True),
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        mp.spawn(
+            _sharded_worker,
+            args=(tp, f"{tmp}/init", cases),
+            nprocs=tp,
+            join=True,
+        )

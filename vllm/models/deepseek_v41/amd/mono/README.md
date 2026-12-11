@@ -98,10 +98,11 @@ step width (`runner.ug_groups_at`). The MoE's down stage runs by queue units
 
 ## DSpark draft head and glue (outside the layer launches)
 
-- `draft_head.py`: with greedy drafts, the 5 Markov positions run vocab-sharded
-  in one Triton launch (each rank's lm_head shard, the bias of the previous
-  token, a cross-rank argmax by tagged words in peer memory). Probabilistic
-  drafts keep `ops/fused_markov.py`.
+- `draft_head.py`: the 5 Markov positions run vocab-sharded in one Triton
+  launch (each rank's lm_head shard, the bias of the previous token, a
+  cross-rank argmax by tagged words in peer memory). Probabilistic drafts take
+  the Gumbel-max of the shard, bit-equal to `ops/fused_markov.py`, and every
+  rank's cache gets the full-vocabulary draft logits through peer staging.
 - `draft_embed.py`: the block's embedding as one launch that reads each token's
   row from the owner rank's vocab shard in peer memory, writing the rows and
   the hc_mult streams. Where it does not apply, the draft takes the target's

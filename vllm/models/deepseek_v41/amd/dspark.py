@@ -469,8 +469,8 @@ class DSparkDeepseekV4ForCausalLM(nn.Module):
         head_hidden: torch.Tensor,
     ) -> bool:
         """DSparkSpeculator._sample_sequential asks this first. With
-        --monokernel, greedy drafts on gfx950 use mono/draft_head.py, others
-        ops/fused_markov.py, and this returns True. For a step that
+        --monokernel, drafts on gfx950 at TP 2, 4 or 8 use mono/draft_head.py,
+        others ops/fused_markov.py, and this returns True. For a step that
         these launches do not take, it returns False, having done nothing,
         and the speculator runs its own loop."""
         from vllm.platforms.rocm import get_cdna_version
