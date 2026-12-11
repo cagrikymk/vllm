@@ -6,8 +6,9 @@ launch.
 Each rank keeps its lm_head logit shard; per position every CTA computes
 `argmax(bf16(base[v] + bf16(W1[prev] . W2[v])))` over its tile and pushes a
 tagged (epoch, position) best word to every rank's peer mailbox, then polls for
-all `tp * T` words. All `T` CTAs must be co-resident; the poll is bounded so
-the GPU cannot hang. The bias may differ from vLLM's GEMV in a last bf16 bit.
+all `tp * T` words. All `T` CTAs must be co-resident. A poll that runs out
+(a rank that did not launch) traps, so the process fails instead of going on
+with stale words. The bias may differ from vLLM's GEMV in a last bf16 bit.
 
 Probabilistic drafts (`_markov_sample_kernel`) take the Gumbel-max of the same
 logits instead. The noise is keyed by request seed, draft step, position and
@@ -78,6 +79,16 @@ def push_to_peers(p0, p1, p2, p3, p4, p5, p6, p7, TP: tl.constexpr, at, value, m
         mask=tl.broadcast_to(mask[None, :], ptrs.shape),
         cache_modifier=".wt",
     )
+
+
+@triton.jit
+def trap_on_timeout(pending):
+    """Abort the kernel (and the process) if a poll ran out with words still
+    missing: a launch must never go on with another rank's stale word."""
+    if pending > 0:
+        tl.inline_asm_elementwise(
+            "s_trap 2", "=v,v", [pending], dtype=tl.int32, is_pure=False, pack=1
+        )
 
 
 @triton.jit
@@ -218,6 +229,7 @@ def _markov_head_kernel(
             got = tl.load(at, cache_modifier=".cv", volatile=True)
             pending = tl.sum(((got >> 33) != tag).to(tl.int32))
             polls += 1
+        trap_on_timeout(pending)
         payload = got & ((1 << 33) - 1)
         win = tl.max(payload, axis=0)
         # the polled lanes are fewer than the MFMA's columns: spread them
@@ -476,6 +488,7 @@ def _markov_sample_kernel(
             got = tl.load(at, cache_modifier=".cv", volatile=True)
             pending = tl.sum(((got >> 49) != tag).to(tl.int32))
             polls += 1
+        trap_on_timeout(pending)
         win = tl.max(got & ((1 << 49) - 1), axis=0)
         prev = tl.where(live, 0x1FFFF - (win & 0x1FFFF), 0)
         if t == 0:
