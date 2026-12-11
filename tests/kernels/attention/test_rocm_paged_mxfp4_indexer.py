@@ -323,10 +323,11 @@ def test_k_store_stays_inside_its_pages(block):
 
 @pytest.mark.parametrize(
     "rows, width, k",
-    # vLLM's kernel below 128 rows, aiter's from 128 rows and on every k=2048
-    [(8, 4096, 512), (128, 4096, 512), (8, 16384, 2048)],
+    # Below 128 rows vLLM's persistent kernel on k=2048 and on rows of up to
+    # 32768, vLLM's per-row kernel on wider ones; aiter's from 128 rows on.
+    [(8, 4096, 512), (8, 16384, 2048), (8, 65536, 512), (128, 4096, 512)],
 )
-def test_topk_matches_torch_on_both_kernels(rows, width, k):
+def test_topk_matches_torch_on_every_kernel(rows, width, k):
     set_random_seed(0)
     logits = torch.randn(rows, width, device=DEVICE)
     lengths = torch.randint(1, width + 1, (rows,), dtype=torch.int32, device=DEVICE)

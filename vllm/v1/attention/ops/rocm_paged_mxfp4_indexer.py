@@ -448,6 +448,22 @@ def _vllm_topk(rows: int, k: int) -> bool:
     return rows < 128 and k < 2048
 
 
+def _persistent_topk(rows: int, width: int, k: int, out: torch.Tensor) -> bool:
+    """Few rows of the candidate top-k or of the compact candidate pool."""
+    return (
+        rows < 128
+        and (k == 2048 or (k == 512 and width <= 32768))
+        and out.is_contiguous()
+    )
+
+
+@functools.cache
+def _persistent_topk_workspace(device: torch.device) -> torch.Tensor:
+    from vllm.model_executor.layers.indexer_topk import RADIX_TOPK_WORKSPACE_SIZE
+
+    return torch.zeros(RADIX_TOPK_WORKSPACE_SIZE, dtype=torch.uint8, device=device)
+
+
 def _topk(
     logits: torch.Tensor,
     lengths: torch.Tensor,
@@ -457,17 +473,29 @@ def _topk(
 ) -> None:
     """Top-k over each row's [0, lengths[row]); -1 pads rows shorter than k.
 
-    aiter's kernel is faster on the candidate top-k and from 128 rows on; below
-    that, a wide decode step is faster on vLLM's. Shape alone decides, so a FULL
-    graph replays the same choice at every context length. `step_rows` is the
-    decode step's row count when `logits` holds a TP rank's slice of it, so the
-    slice runs the kernel the whole step would.
+    Below 128 rows, vLLM's persistent kernel (one sampled-threshold workgroup
+    a row on gfx950) is the fastest on the candidate top-k (k = 2048) and on
+    top-512 rows of up to 32768 logits, and vLLM's per-row kernel on wider
+    ones; from 128 rows on, aiter's is. Shape alone decides, so a FULL graph
+    replays the same choice at every context length. `step_rows` is the decode
+    step's row count when `logits` holds a TP rank's slice of it, so the slice
+    runs the kernel the whole step would.
     """
     rows, width = logits.shape
     if rows == 0:
         return
     kernel_rows = rows if step_rows is None else step_rows
-    if width >= k and not _vllm_topk(kernel_rows, k):
+    if width >= k and _persistent_topk(kernel_rows, width, k, out):
+        # max_seq_len is the row width, the bound every graph replay keeps.
+        torch.ops._C.persistent_topk(
+            logits,
+            lengths.reshape(-1),
+            out,
+            _persistent_topk_workspace(logits.device),
+            k,
+            width,
+        )
+    elif width >= k and not _vllm_topk(kernel_rows, k):
         _aiter_topk()(
             logits,
             1,
