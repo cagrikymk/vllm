@@ -457,6 +457,29 @@ def _persistent_topk(rows: int, width: int, k: int, out: torch.Tensor) -> bool:
     )
 
 
+# The multi-workgroup top-512 (csrc/attention/dsa/topk/topk512_multiblock.cu):
+# rows it takes at most, and its workspace (int64) for that many rows.
+_MULTIBLOCK_MAX_ROWS = 16
+
+
+def _multiblock_topk(rows: int, width: int, k: int, out: torch.Tensor) -> bool:
+    """Few rows of a dense top-512 wider than the compact pool."""
+    return (
+        k == 512
+        and rows <= _MULTIBLOCK_MAX_ROWS
+        and 32768 < width <= 1 << 20
+        and out.stride(1) == 1
+    )
+
+
+@functools.cache
+def _multiblock_topk_workspace(device: torch.device) -> torch.Tensor:
+    # Per row: 64 blocks x 4 waves of a count word and 512 entries, an epoch.
+    # Zero at the start; every call leaves it fit for the next.
+    words = _MULTIBLOCK_MAX_ROWS * (64 * 4 * (1 + 512) + 1)
+    return torch.zeros(words, dtype=torch.int64, device=device)
+
+
 @functools.cache
 def _persistent_topk_workspace(device: torch.device) -> torch.Tensor:
     from vllm.model_executor.layers.indexer_topk import RADIX_TOPK_WORKSPACE_SIZE
@@ -473,10 +496,12 @@ def _topk(
 ) -> None:
     """Top-k over each row's [0, lengths[row]); -1 pads rows shorter than k.
 
-    Below 128 rows, vLLM's persistent kernel (one sampled-threshold workgroup
-    a row on gfx950) is the fastest on the candidate top-k (k = 2048) and on
-    top-512 rows of up to 32768 logits, and vLLM's per-row kernel on wider
-    ones; from 128 rows on, aiter's is. Shape alone decides, so a FULL graph
+    Up to 16 rows, the multi-workgroup kernel takes the top-512 of rows wider
+    than 32768 logits (the dense layers). Below 128 rows, vLLM's persistent
+    kernel (one sampled-threshold workgroup a row on gfx950) is the fastest
+    on the candidate top-k (k = 2048) and on top-512 rows of up to 32768
+    logits, and vLLM's per-row kernel on wider ones; from 128 rows on,
+    aiter's is. Shape alone decides, so a FULL graph
     replays the same choice at every context length. `step_rows` is the decode
     step's row count when `logits` holds a TP rank's slice of it, so the slice
     runs the kernel the whole step would.
@@ -485,7 +510,17 @@ def _topk(
     if rows == 0:
         return
     kernel_rows = rows if step_rows is None else step_rows
-    if width >= k and _persistent_topk(kernel_rows, width, k, out):
+    if _multiblock_topk(kernel_rows, width, k, out):
+        # A row over up to 40 workgroups, about one a CU in all.
+        torch.ops._C.topk512_multiblock(
+            logits,
+            lengths.reshape(-1),
+            out,
+            _multiblock_topk_workspace(logits.device),
+            min(40, max(8, 256 // kernel_rows)),
+            _MULTIBLOCK_MAX_ROWS,
+        )
+    elif width >= k and _persistent_topk(kernel_rows, width, k, out):
         # max_seq_len is the row width, the bound every graph replay keeps.
         torch.ops._C.persistent_topk(
             logits,

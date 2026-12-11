@@ -614,6 +614,12 @@ void persistent_topk(const torch::stable::Tensor& logits,
                      torch::stable::Tensor& workspace, int64_t k,
                      int64_t max_seq_len);
 
+void topk512_multiblock(const torch::stable::Tensor& logits,
+                        const torch::stable::Tensor& lengths,
+                        torch::stable::Tensor& output,
+                        torch::stable::Tensor& workspace, int64_t num_blocks,
+                        int64_t max_rows);
+
 #ifdef VLLM_ENABLE_COOPERATIVE_TOPK
 void cooperative_topk(const torch::stable::Tensor& logits,
                       const torch::stable::Tensor& lengths,

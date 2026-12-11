@@ -324,8 +324,16 @@ def test_k_store_stays_inside_its_pages(block):
 @pytest.mark.parametrize(
     "rows, width, k",
     # Below 128 rows vLLM's persistent kernel on k=2048 and on rows of up to
-    # 32768, vLLM's per-row kernel on wider ones; aiter's from 128 rows on.
-    [(8, 4096, 512), (8, 16384, 2048), (8, 65536, 512), (128, 4096, 512)],
+    # 32768; up to 16 rows the multi-workgroup kernel on wider k=512 rows,
+    # vLLM's per-row kernel past that; aiter's from 128 rows on.
+    [
+        (8, 4096, 512),
+        (8, 16384, 2048),
+        (8, 65536, 512),
+        (6, 524288, 512),
+        (24, 65536, 512),
+        (128, 4096, 512),
+    ],
 )
 def test_topk_matches_torch_on_every_kernel(rows, width, k):
     set_random_seed(0)
@@ -340,6 +348,50 @@ def test_topk_matches_torch_on_every_kernel(rows, width, k):
         got = out[r]
         assert torch.equal(got[got >= 0].sort().values, want.int())
         assert int((got == -1).sum()) == k - n
+
+
+def _assert_topk_ties(row, logits, k):
+    """`row` is a top-k of `logits`, any of the columns tied at the cut."""
+    want = min(k, logits.numel())
+    sel = row[row >= 0].long()
+    assert sel.numel() == want and sel.unique().numel() == want
+    assert int((row == -1).sum()) == k - want
+    if want:
+        assert int(sel.max()) < logits.numel()
+        cut = logits.topk(want).values[-1]
+        rest = torch.ones_like(logits, dtype=torch.bool)
+        rest[sel] = False
+        assert bool((logits[sel] >= cut).all()) and bool((logits[rest] <= cut).all())
+
+
+@pytest.mark.parametrize("dist", ["normal", "hot", "zeros", "equal"])
+def test_multiblock_topk(dist):
+    """The multi-workgroup top-512 on rows of every length class (padding
+    only, one workgroup, sampled), on a hot window of recent columns, a mass
+    of equal keys near the cut and an all-equal row (the fallback), over
+    repeated calls sharing its workspace."""
+    set_random_seed(0)
+    rows, width = 16, 1 << 18
+    logits = torch.randn(rows, width, device=DEVICE)
+    lengths = torch.tensor(
+        [0, 1, 300, 512, 513, 4096, 4097, 9000]
+        + torch.randint(20000, width + 1, (rows - 8,)).tolist(),
+        dtype=torch.int32,
+        device=DEVICE,
+    )
+    for r in range(rows):
+        n = int(lengths[r])
+        if dist == "hot" and n > 2048:  # the top 512 in the last 1024 columns
+            logits[r, n - 1024 : n] += 6.0
+        elif dist == "zeros":  # ~1000 positives, the rest exactly 0
+            logits[r] = torch.where(logits[r] > 3.1, logits[r], 0.0)
+        elif dist == "equal":
+            logits[r] = 0.5
+    for call in range(3):
+        out = torch.full((rows, 512), 7, dtype=torch.int32, device=DEVICE)
+        ops._topk(logits, lengths, out, 512)
+        for r in range(rows):
+            _assert_topk_ties(out[r], logits[r, : int(lengths[r])], 512)
 
 
 def _assert_packs_from_row_lens(out, md, block_table, block_size):
