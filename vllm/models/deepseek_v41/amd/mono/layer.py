@@ -82,7 +82,13 @@ EPOCH_WORDS = EPOCH_COUNTERS + COUNTER_WORDS
 # after those. The last points (moe.TL_UG_POINTS) split the ug stage of a
 # step with one token tile.
 K2_SEAM_POINT = mb_back.BACK_POINTS
-K2_POINTS = K2_SEAM_POINT + 3 + len(moe.TL_STAGES) + len(moe.TL_UG_POINTS)
+K2_POINTS = (
+    K2_SEAM_POINT
+    + 3
+    + len(moe.TL_STAGES)
+    + len(moe.TL_UG_POINTS)
+    + len(moe.TL_DBG_POINTS)
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -835,7 +841,7 @@ def run_ffn(
     bid = fx.block_idx.x
     tid = fx.thread_idx.x
 
-    def mark(point, core_clock=False):
+    def mark(point, core_clock=False, value=None):
         # Thread 0 of the CTA stores the 100 MHz clock at this CTA's record,
         # the same way the attention back's stamps do. With core_clock it
         # stores the shader clock counter (s_memtime) instead. Two such
@@ -843,7 +849,9 @@ def run_ffn(
         # at in between.
         if const_expr(tl is not None):  # noqa: SIM102 (a build-time and a run-time test)
             if tid == 0:
-                if const_expr(core_clock):
+                if const_expr(value is not None):
+                    t = fx.Int64(value)
+                elif const_expr(core_clock):
                     t = fx.Int64(
                         llvm.call_intrinsic(T.i64, "llvm.amdgcn.s.memtime", [], [], [])
                     )
@@ -933,6 +941,14 @@ def run_ffn(
     # attention, so it stamps its own start here.
     if const_expr(part is not None):
         mark(0)
+    if const_expr(tl is not None):
+        ca["dbg_polled"] = lambda: mark(
+            K2_SEAM_POINT
+            + 3
+            + len(moe.TL_STAGES)
+            + len(moe.TL_UG_POINTS)
+            + moe.TL_DBG_POINTS.index("seam polled")
+        )
     if const_expr(key.tuned_seam):
         # reduce and slice fused, then the norms (the MoE waits on them), then
         # the gates, whose outputs nothing in this launch waits on: past one

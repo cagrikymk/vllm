@@ -339,7 +339,7 @@ def stage_reduce_slice(c, task, reduce=True):
                     (own, attn_region_pair(src, t, s, col), 2)
                     for src in range(c["d"].tp)
                 ]
-                reduce_slice_quad(c, task, t, col, c["poll"](ws), rw, cmv, postv, prev)
+                reduce_slice_quad(c, task, t, col, _polled(c, ws), rw, cmv, postv, prev)
         else:
             # K1: the owed post's sublayer output is the caller's ``pend`` row
             pw = ld_vec(a["pend"], (t * HIDDEN + col) // 2, 2)
@@ -350,6 +350,13 @@ def stage_reduce_slice(c, task, reduce=True):
         stage_fl(c, fs)
     gpu.barrier()
     slice_rest(c, task)
+
+
+def _polled(c, ws):
+    got = c["poll"](ws)
+    if c.get("dbg_polled") is not None:
+        c["dbg_polled"]()
+    return got
 
 
 @traced

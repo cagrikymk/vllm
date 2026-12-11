@@ -192,6 +192,26 @@ TL_UG_POINTS = (
     "ug inputs clock",
     "ug gemv clock",
 )
+# debug stamps past those (``c["dbg"]``): the down stage's first take, the end
+# of each of its first units, the combine's start, the shared stage's gate and
+# up GEMVs, the seam's first partials polled, and the down units run (a count)
+TL_DBG_POINTS = (
+    "dn take0",
+    "dn u0",
+    "dn u1",
+    "dn u2",
+    "route polled",
+    "route topk",
+    "router xrdy",
+    "dn comb0",
+    "sh gate",
+    "sh up",
+    "seam polled",
+    "dn units",
+    "ldroute polled",
+    "xq xrdy",
+)
+DBG0 = len(TL_UG_POINTS)
 
 
 # the MoE stages' kernel arguments, in launch order
@@ -466,6 +486,7 @@ def stage_route(c, t):
                 for h in (0, 2)
             ]
         )
+        _dbg(c, 4)
         logits = []
         for i in range_constexpr(ept):
             parts = got[2 * i] + got[2 * i + 1]
@@ -519,6 +540,7 @@ def stage_route(c, t):
             my_w = (lane == k).select(w, my_w)
             my_id = (lane == k).select(win_id, my_id)
         scale = fx.Float32(SCALE) / fx.max(total, fx.Float32(1e-20))
+        _dbg(c, 5)
         if lane < topk:
             for r in range_constexpr(ROUTE_COPIES):
                 at = (r * c["S"] + t) * 2 * topk + lane
@@ -551,6 +573,7 @@ def load_route(c, tab):
     idxs = [plus(pas, tid) for pas in range(0, 2 * n, THREADS)]
     copy_at = c["bid"] % ROUTE_COPIES * (2 * n)
     got = c["poll"]([(c["route"], copy_at + fx.min(idx, 2 * n - 1), 1) for idx in idxs])
+    _dbg(c, 12)
     for i in range_constexpr(len(idxs)):
         if idxs[i] < 2 * n:
             fx.ptr_store(got[i][0], tab + idxs[i])
@@ -670,6 +693,7 @@ def stage_shared(c, task, gops, t0, n, uops=None):
     rows = None if isinstance(n, int) else n
     gemv_fp8_mfmas(c, HIDDEN, c["xl"], c["xsl"], red, gops, rows=rows)
     gpu.barrier()
+    _dbg(c, 8)
     gate = fx.Float32(0.0)
     if tid < ROWS * n:
         gate = row_sum(red, tid % ROWS, tid // ROWS)
@@ -680,6 +704,7 @@ def stage_shared(c, task, gops, t0, n, uops=None):
         )
     gemv_fp8_mfmas(c, HIDDEN, c["xl"], c["xsl"], red, uops, rows=rows)
     gpu.barrier()
+    _dbg(c, 9)
     if tid < ROWS * n:
         r = tid % ROWS
         t = plus(t0, tid // ROWS)
@@ -2432,6 +2457,11 @@ def take_down_rank_unit(c):
     return v & fx.Int32(0xFFFF), v >> fx.Int32(16)
 
 
+def _dbg(c, k, value=None):
+    if c.get("dbg") is not None:
+        c["dbg"](k, value)
+
+
 @traced
 def run_down_y(c, tasks, unit):
     """Down units from the launch's queue (DNQ), starting at `unit` (this
@@ -2445,9 +2475,14 @@ def run_down_y(c, tasks, unit):
     total = routed + shared
     sl = c["wsl"] + c["wave"] * wsl_words(c["d"])
     unit = fx.Int32(unit)
+    done = fx.Int32(0)
     while unit < total:
         down_y_run(c, unit, sl, routed, shared)
+        _dbg(c, 1 + fx.min(done, fx.Int32(2)))
+        done = done + 1
         unit = take_down_unit(c)
+    _dbg(c, 7)
+    _dbg(c, 11, done)
     c = dict(c, peer_addr=c["push_bases"]().__getitem__) if c["push_bases"] else c
     for pas in range_constexpr(0, len(tasks) * c["S"] * (ROWS // 2), THREADS):
         down_y_combine(c, tasks, plus(pas, c["tid"]))
@@ -2908,6 +2943,11 @@ def run_moe(c, key, bid, tls, tl0):
 
     c["ug_mark"] = None if mark is None else ug_mark
 
+    def dbg(k, value=None):
+        mark(ug_in_point + DBG0 + k, value=value)
+
+    c["dbg"] = None if mark is None else dbg
+
     def stamp(on, tls, tid, k):
         if const_expr(mark is not None):
             mark(k)
@@ -2920,6 +2960,7 @@ def run_moe(c, key, bid, tls, tl0):
     ug_tasks = c["rs"].max_u * c["rs"].ug_parts
     for t in range(first_task(bid, XQ0), s, BLOCKS):
         await_x(c, [t])
+        _dbg(c, 13)
         stage_xq(c, t)
         publish(c["put"], c["x8rdy"], t, 1, tid == 0)
     stamp(timeline, tls, tid, tl0 + 1)
@@ -2928,6 +2969,7 @@ def run_moe(c, key, bid, tls, tl0):
         # tuned: the gate weights in flight before x's wait
         wvs = router_task_weights(c, task) if key.tuned else None
         await_x(c, list(range(s)))
+        _dbg(c, 6)
         stage_router(c, task, wvs)
     stamp(timeline, tls, tid, tl0 + 2)
     for t in range(first_task(bid, route0), s, BLOCKS):
@@ -3005,6 +3047,7 @@ def run_moe(c, key, bid, tls, tl0):
     down_task = first_task(bid, DOWN0)
     if const_expr(c["rs"].down_y):
         rank, unit0 = take_down_rank_unit(c)
+        _dbg(c, 0)
         has_second = rank < DOWN_TASKS - BLOCKS
         cy = dict(c)
         cy["second_live"] = has_second
