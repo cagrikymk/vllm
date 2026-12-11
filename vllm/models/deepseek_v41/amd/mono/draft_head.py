@@ -8,7 +8,8 @@ Each rank keeps its lm_head logit shard; per position every CTA computes
 tagged (epoch, position) best word to every rank's peer mailbox, then polls for
 all `tp * T` words. All `T` CTAs must be co-resident. A poll that runs out
 (a rank that did not launch) traps, so the process fails instead of going on
-with stale words. The bias may differ from vLLM's GEMV in a last bf16 bit.
+with stale words; a row count's first launch compiles on every rank before any
+rank launches it. The bias may differ from vLLM's GEMV in a last bf16 bit.
 
 Probabilistic drafts (`_markov_sample_kernel`) take the Gumbel-max of the same
 logits instead. The noise is keyed by request seed, draft step, position and
@@ -511,6 +512,19 @@ def _markov_sample_kernel(
         tl.store(epoch_ptr, epoch + 1)
 
 
+def _launch(kernel, grid, args, meta, compiled: set, group) -> None:
+    """`kernel[grid](*args, **meta)`. A row count's first launch compiles on
+    every rank first: a rank still compiling would leave its peers' bounded
+    polls to run out."""
+    if meta["ROWS"] not in compiled:
+        from vllm.models.deepseek_v41.amd.mono.common.peer_memory import tp_agree
+
+        kernel.warmup(*args, grid=grid, **meta)
+        tp_agree(True, group)
+        compiled.add(meta["ROWS"])
+    kernel[grid](*args, **meta)
+
+
 def geometry(tp: int, nvalid: int) -> tuple[int, int]:
     """(CTAs per rank, tiles per CTA) for a shard of `nvalid` token ids;
     `tp * CTAs` is a power of two."""
@@ -539,6 +553,7 @@ class ShardedMarkovHead:
         )
 
         self.tp, self.rank, self.steps = tp, rank, steps
+        self.group, self.compiled = group, set()
         self.vocab_start, self.nvalid = vocab_start, nvalid
         self.ctas, self.sub = geometry(tp, nvalid)
         self.tile = TILE
@@ -569,7 +584,7 @@ class ShardedMarkovHead:
         assert 1 <= rows <= MAX_ROWS and local_logits.shape[0] == rows * self.steps
         assert local_logits.dtype == torch.bfloat16 and local_logits.stride(1) == 1
         rank_r = markov_w1.shape[1]
-        _markov_head_kernel[(self.ctas,)](
+        args = (
             local_logits,
             local_logits.stride(0),
             markov_w1,
@@ -585,6 +600,8 @@ class ShardedMarkovHead:
             self.rank,
             self.vocab_start,
             self.nvalid,
+        )
+        meta = dict(
             ROWS=rows,
             STEPS=self.steps,
             RANK=rank_r,
@@ -597,6 +614,9 @@ class ShardedMarkovHead:
             MAX_POLLS=_MAX_POLLS,
             num_warps=NUM_WARPS,
             num_stages=1,
+        )
+        _launch(
+            _markov_head_kernel, (self.ctas,), args, meta, self.compiled, self.group
         )
 
     def close(self) -> None:
@@ -712,15 +732,9 @@ class ShardedMarkovSampler:
             num_warps=NUM_WARPS,
             num_stages=1,
         )
-        if rows not in self.compiled:
-            # A rank still compiling would leave its peers' bounded polls to
-            # run out: every rank compiles first, then all launch.
-            from vllm.models.deepseek_v41.amd.mono.common.peer_memory import tp_agree
-
-            _markov_sample_kernel.warmup(*args, grid=(self.ctas,), **meta)
-            tp_agree(True, self.group)
-            self.compiled.add(rows)
-        _markov_sample_kernel[(self.ctas,)](*args, **meta)
+        _launch(
+            _markov_sample_kernel, (self.ctas,), args, meta, self.compiled, self.group
+        )
 
     def close(self) -> None:
         self.peer.close()
