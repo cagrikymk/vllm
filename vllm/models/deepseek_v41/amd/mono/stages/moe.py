@@ -210,6 +210,8 @@ TL_DBG_POINTS = (
     "dn units",
     "ldroute polled",
     "xq xrdy",
+    "sh issued",
+    "sh x",
 )
 DBG0 = len(TL_UG_POINTS)
 
@@ -683,7 +685,7 @@ def _silu_mul(g, u):
 
 
 @traced
-def stage_shared(c, task, gops, t0, n, uops=None):
+def stage_shared(c, task, gops, t0, n, uops=None, quant=True):
     """Gate rows 16 task .. (weights `gops`), up rows 576 + 16 task .. against
     tokens t0 .. t0 + n (their x in LDS; `n` traced: a tile a CTA picks at run
     time) -> bf16 -> silu x up -> SMID; an odd task then quantizes its group of
@@ -713,9 +715,10 @@ def stage_shared(c, task, gops, t0, n, uops=None):
         c["put"](c["smid"], t * d.sh_inter + task * ROWS + r, v)
         fx.ptr_store(v, c["pair"] + tid)
     gpu.barrier()
-    if task % 2 == 1:
-        smid_quant(c, task, t0, n)
-    gpu.barrier()
+    if const_expr(quant):
+        if task % 2 == 1:
+            smid_quant(c, task, t0, n)
+        gpu.barrier()
 
 
 @traced
@@ -2996,12 +2999,16 @@ def run_moe(c, key, bid, tls, tl0):
         )
         # tuned, past one tile: the up rows' too (the HBM latencies overlapped)
         uops = None
-        if const_expr(key.tuned and multi):
+        if const_expr(key.tuned):
             up = shared_tasks + unit % shared_tasks
             uops = gemv_fp8_loads(c, a["sgu"], a["sgu_s"], HIDDEN, up, row_major=True)
         if const_expr(not multi):
+            _dbg(c, 14)
             load_x8_rows(c, "x8", "x8s", c["x8l"], c["x8sl"], lambda j: j, s)
-            stage_shared(c, unit, gops, 0, s, uops)
+            _dbg(c, 15)
+            # one tile: an odd task's quant (which waits on the even task's
+            # SMID) past this CTA's ug: only the down stage's shared units read it
+            stage_shared(c, unit, gops, 0, s, uops, quant=not key.tuned)
         else:
             t0 = unit // shared_tasks * TILE
             n = fx.min(fx.Int32(TILE), s - t0)
@@ -3034,6 +3041,10 @@ def run_moe(c, key, bid, tls, tl0):
                     mark(ug_in_point + 3, core_clock=True)
             loaded = fx.Int32(1)
             stage_ug(c, task)
+    if const_expr(key.tuned and not multi):
+        if (unit < c["rs"].shared_units) & (unit % 2 == 1):
+            smid_quant(c, unit, 0, s)
+        gpu.barrier()
     stamp(timeline, tls, tid, tl0 + 5)
     assert BLOCKS < DOWN_TASKS <= 2 * BLOCKS
     # the route table is in LDS already past one token tile (every CTA loads it
