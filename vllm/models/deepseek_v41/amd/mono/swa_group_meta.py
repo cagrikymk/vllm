@@ -113,7 +113,7 @@ def _decode_swa_meta_body(
 _tables: dict[tuple, torch.Tensor] = {}
 
 # Fields of a group's row in the table of `_decode_swa_meta_groups_kernel`.
-FIELDS = 13
+FIELDS = 14
 
 
 @triton.jit(do_not_specialize=["num_tokens", "num_reqs"])
@@ -128,11 +128,22 @@ def _decode_swa_meta_groups_kernel(
     ROWS: tl.constexpr,
     TAIL: tl.constexpr,
     FIELDS: tl.constexpr,
+    NONCAUSAL: tl.constexpr,
+    WRITE_REQ: tl.constexpr,
 ):
     """Program g writes the group of table row g (int64 fields: slot_mapping,
     is_valid, indices, indices_stride, lens, lens_size, ragged, indptr,
-    block_table, block_table_stride, replay_start, window_size, block_size)."""
+    block_table, block_table_stride, replay_start, window_size, block_size,
+    token_to_req). WRITE_REQ also writes each token's request to token_to_req,
+    as `compute_token_to_req_indices`."""
     row = table_ptr + tl.program_id(0) * FIELDS
+    if WRITE_REQ:
+        rows = tl.arange(0, ROWS)
+        tl.store(
+            tl.load(row + 13).to(tl.pointer_type(tl.int32)) + rows,
+            _token_request(query_start_loc_ptr, rows, num_reqs),
+            mask=rows < num_tokens,
+        )
     _decode_swa_meta_body(
         tl.load(row).to(tl.pointer_type(tl.int64)),
         tl.load(row + 1).to(tl.pointer_type(tl.int1)),
@@ -156,7 +167,7 @@ def _decode_swa_meta_groups_kernel(
         BLOCK,
         ROWS,
         TAIL,
-        False,
+        NONCAUSAL,
         True,
     )
 
@@ -175,11 +186,13 @@ class SwaGroup:
     indptr: torch.Tensor
     window_size: int
     block_size: int
+    token_to_req: torch.Tensor | None = None
 
 
-def launch_groups(groups, query_start_loc, seq_lens, num_tokens):
+def launch_groups(groups, query_start_loc, seq_lens, num_tokens, noncausal=False):
     """Write the decode metadata of several SWA groups (same index width) in
-    one launch, as `launch` does for each."""
+    one launch, as `launch` does for each, and with their token_to_req, the
+    request of each token."""
     width = groups[0].indices.shape[-1]
     rows = tuple(
         (
@@ -196,9 +209,12 @@ def launch_groups(groups, query_start_loc, seq_lens, num_tokens):
             g.replay_start.data_ptr(),
             g.window_size,
             g.block_size,
+            0 if g.token_to_req is None else g.token_to_req.data_ptr(),
         )
         for g in groups
     )
+    write_req = groups[0].token_to_req is not None
+    assert all((g.token_to_req is not None) == write_req for g in groups)
     table = _tables.get(rows)
     if table is None:
         table = torch.tensor(rows, dtype=torch.int64, device=query_start_loc.device)
@@ -214,6 +230,8 @@ def launch_groups(groups, query_start_loc, seq_lens, num_tokens):
         ROWS=triton.next_power_of_2(num_tokens),
         TAIL=TAIL_BLOCK,
         FIELDS=FIELDS,
+        NONCAUSAL=noncausal,
+        WRITE_REQ=write_req,
         num_warps=4,
     )
 

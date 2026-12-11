@@ -608,6 +608,12 @@ class DeepseekV41ROCMAiterSparseSWAMetadataBuilder(DeepseekV41SparseSWAMetadataB
 
         swa_decode_meta.update(self, metadata)
 
+    @classmethod
+    def update_draft_decode_metadata_groups(cls, items) -> None:
+        from vllm.models.deepseek_v41.amd.ops import swa_decode_meta
+
+        swa_decode_meta.update_groups(items)
+
 
 class DeepseekV41RocmMxfp4Indexer(DeepseekV4Indexer):
     """The indexer on aiter's paged MXFP4 cache: its K store and Q quant write

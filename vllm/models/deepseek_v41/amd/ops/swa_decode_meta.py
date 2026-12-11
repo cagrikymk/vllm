@@ -398,10 +398,8 @@ def update(builder, metadata) -> None:
     num_tokens = metadata.num_decode_tokens
     if num_tokens == 0:
         return
-    from vllm.v1.attention.backends.mla import sparse_swa
     from vllm.v1.attention.ops.metadata import compute_token_to_req_indices
 
-    noncausal = builder.decode_swa_indices_noncausal
     compute_token_to_req_indices(
         metadata.query_start_loc, metadata.token_to_req_indices, num_tokens, num_tokens
     )
@@ -421,10 +419,71 @@ def update(builder, metadata) -> None:
         num_tokens,
         builder.window_size,
         builder.block_size,
-        noncausal=noncausal is not None
-        and metadata.decode_swa_indices.data_ptr() == noncausal.data_ptr(),
+        noncausal=_noncausal(builder, metadata),
     )
-    tile_sched = builder.build_tile_scheduler(num_tokens)
+    _update_tile_scheds(builder, metadata)
+
+
+def update_groups(items) -> None:
+    """`update` for (builder, metadata) pairs of one decode step, in one launch
+    when they read the same rows into indices of one shape."""
+    from vllm.models.deepseek_v41.amd.mono import swa_group_meta as sgm
+
+    first = items[0][1]
+    num_tokens = first.num_decode_tokens
+    noncausal = _noncausal(*items[0])
+    if not (
+        len(items) > 1
+        and 0 < num_tokens <= min(sgm.GROUPS_MAX_ROWS, ONE_PROGRAM_ROWS)
+        and all(
+            m.num_decode_tokens == num_tokens
+            and m.query_start_loc.data_ptr() == first.query_start_loc.data_ptr()
+            and m.query_start_loc.shape == first.query_start_loc.shape
+            and m.seq_lens.data_ptr() == first.seq_lens.data_ptr()
+            and m.decode_swa_indices.shape == first.decode_swa_indices.shape
+            and _noncausal(b, m) == noncausal
+            and m.replay_start is not None
+            for b, m in items
+        )
+    ):
+        for builder, metadata in items:
+            update(builder, metadata)
+        return
+    groups = [
+        sgm.SwaGroup(
+            slot_mapping=m.slot_mapping,
+            block_table=m.block_table,
+            replay_start=m.replay_start,
+            is_valid=m.is_valid_token,
+            indices=m.decode_swa_indices,
+            lens=b.decode_swa_lens,
+            ragged=b.decode_swa_ragged_indices_buffer,
+            indptr=b.decode_swa_ragged_indptr_buffer,
+            window_size=b.window_size,
+            block_size=b.block_size,
+            token_to_req=m.token_to_req_indices,
+        )
+        for b, m in items
+    ]
+    sgm.launch_groups(
+        groups, first.query_start_loc, first.seq_lens, num_tokens, noncausal
+    )
+    for builder, metadata in items:
+        _update_tile_scheds(builder, metadata)
+
+
+def _noncausal(builder, metadata) -> bool:
+    noncausal = builder.decode_swa_indices_noncausal
+    return (
+        noncausal is not None
+        and metadata.decode_swa_indices.data_ptr() == noncausal.data_ptr()
+    )
+
+
+def _update_tile_scheds(builder, metadata) -> None:
+    from vllm.v1.attention.backends.mla import sparse_swa
+
+    tile_sched = builder.build_tile_scheduler(metadata.num_decode_tokens)
     metadata.tile_sched_swaonly = tile_sched[sparse_swa._LAYER_TYPE_SWAONLY]
     metadata.tile_sched_c4a = tile_sched[sparse_swa._LAYER_TYPE_C4A]
     metadata.tile_sched_c128a = tile_sched[sparse_swa._LAYER_TYPE_C128A]

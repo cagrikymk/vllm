@@ -770,6 +770,16 @@ class AttentionMetadataBuilder(ABC, Generic[M]):
         """
         raise NotImplementedError
 
+    @classmethod
+    def update_draft_decode_metadata_groups(
+        cls, items: list[tuple["AttentionMetadataBuilder", M]]
+    ) -> None:
+        """`update_draft_decode_metadata` for the (builder, metadata) pairs of
+        the draft groups whose builders are of this class, which a builder can
+        override to update them together."""
+        for builder, metadata in items:
+            builder.update_draft_decode_metadata(metadata)
+
 
 class AttentionLayer(Protocol):
     _q_scale: torch.Tensor

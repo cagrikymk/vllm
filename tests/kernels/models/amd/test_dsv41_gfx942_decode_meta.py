@@ -292,3 +292,107 @@ def test_topk_pack_from_row_lens_matches_vllm(rows):
     assert torch.equal(out[2], ref[2])
     assert torch.equal(out[1], ref[1])
     assert torch.equal(out[0][:nnz], ref[0][:nnz])
+
+
+class _AnyKey(dict):
+    def __missing__(self, key):
+        return None
+
+
+def _draft_group(c, g, width, noncausal):
+    """One draft SWA group's builder and metadata over batch c, with its own
+    block table, slot mapping and replay starts."""
+    from types import SimpleNamespace
+
+    b = _swa_buffers(width, noncausal)
+    n = c["n"]
+    slot_mapping = torch.randint(0, 1 << 30, (n,), generator=g, dtype=torch.int64)
+    slot_mapping[torch.rand(n, generator=g) < 0.15] = -1
+    block_table = c["block_table"].cpu()
+    block_table = block_table[torch.randperm(block_table.shape[0], generator=g)]
+    builder = SimpleNamespace(
+        decode_swa_lens=b["lens"],
+        decode_swa_ragged_indices_buffer=b["ragged"],
+        decode_swa_ragged_indptr_buffer=b["indptr"],
+        decode_swa_ragged_counts_buffer=b["counts"],
+        decode_swa_indices_noncausal=b["indices"] if noncausal else None,
+        window_size=WINDOW,
+        block_size=c["block_size"],
+        build_tile_scheduler=lambda num_tokens: _AnyKey(),
+    )
+    metadata = SimpleNamespace(
+        num_decode_tokens=n,
+        query_start_loc=c["query_start_loc"],
+        seq_lens=c["seq_lens"],
+        token_to_req_indices=torch.full(
+            (MAX_TOKENS,), -7, dtype=torch.int32, device="cuda"
+        ),
+        slot_mapping=slot_mapping.cuda(),
+        is_valid_token=b["is_valid"][:n],
+        decode_swa_indices=b["indices"],
+        block_table=block_table.cuda(),
+        replay_start=c["replay_start"].roll(1),
+        flashinfer_sparse_index_cache={},
+    )
+    return builder, metadata
+
+
+def _draft_outputs(builder, metadata):
+    n = metadata.num_decode_tokens
+    nnz = int(builder.decode_swa_ragged_indptr_buffer[n])
+    return [
+        metadata.token_to_req_indices[:n].clone(),
+        metadata.is_valid_token.clone(),
+        metadata.decode_swa_indices[:n].clone(),
+        builder.decode_swa_lens.clone(),
+        builder.decode_swa_ragged_indptr_buffer[: n + 1].clone(),
+        builder.decode_swa_ragged_indices_buffer[:nnz].clone(),
+    ]
+
+
+@pytest.mark.parametrize("noncausal", [False, True])
+def test_draft_groups_in_one_launch_match_each_update(monkeypatch, noncausal):
+    """update_groups writes the draft step's SWA groups as update does for
+    each, token_to_req_indices included, in one launch."""
+    from vllm.models.deepseek_v41.amd.mono import swa_group_meta
+    from vllm.models.deepseek_v41.amd.ops import swa_decode_meta
+    from vllm.v1.attention.backends.mla.compressor_utils import (
+        get_dspark_swa_index_width,
+    )
+
+    width = get_dspark_swa_index_width(WINDOW, 5) if noncausal else WINDOW
+    g = torch.Generator().manual_seed(4321)
+    launches = []
+    launch_groups = swa_group_meta.launch_groups
+    monkeypatch.setattr(
+        swa_group_meta,
+        "launch_groups",
+        lambda *args: launches.append(1) or launch_groups(*args),
+    )
+    done = 0
+    while done < 60:
+        c = _swa_case(g, swa_decode_meta.ONE_PROGRAM_ROWS)
+        if c is None:
+            continue
+        done += 1
+        items = [_draft_group(c, g, width, noncausal) for _ in range(3)]
+        for builder, metadata in items:
+            swa_decode_meta.update(builder, metadata)
+        want = [_draft_outputs(*item) for item in items]
+        for builder, metadata in items:
+            metadata.token_to_req_indices.fill_(-7)
+            metadata.is_valid_token.copy_(~metadata.is_valid_token)
+            for t in (
+                metadata.decode_swa_indices,
+                builder.decode_swa_lens,
+                builder.decode_swa_ragged_indices_buffer,
+                builder.decode_swa_ragged_indptr_buffer,
+            ):
+                t.fill_(-7)
+        launches.clear()
+        swa_decode_meta.update_groups(items)
+        assert launches == [1]
+        for i, item in enumerate(items):
+            got = _draft_outputs(*item)
+            for k, (w, o) in enumerate(zip(want[i], got)):
+                assert torch.equal(w, o), (done, i, k)

@@ -801,9 +801,14 @@ class DraftModelSpeculator(BaseSpeculator):
                 self.block_tables.cp_rank,
                 self.block_tables.cp_interleave,
             )
+        by_class: dict[type, list] = {}
         for groups in self.attn_groups:
             for group in groups:
-                group.update_draft_decode_metadata(attn_metadata)
+                builder = group.get_metadata_builder()
+                metadata = attn_metadata[group.layer_names[0]]
+                by_class.setdefault(type(builder), []).append((builder, metadata))
+        for cls, items in by_class.items():
+            cls.update_draft_decode_metadata_groups(items)
 
     def _map_kernel_block_tables(self) -> None:
         """Refresh the persistent kernel block tables a FULL graph reads."""
